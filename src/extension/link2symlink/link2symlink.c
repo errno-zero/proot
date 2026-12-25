@@ -303,6 +303,9 @@ static int l2s_rename(const char *old_path, const char *new_path)
 			new_dir_fd < 0 ? AT_FDCWD : new_dir_fd, new_name);
 }
 
+/* Whether PRoot holds the lock lock_chains() takes.  */
+static bool chains_are_locked;
+
 /* The last directory lock_chains() has waited for in vain, and the time
  * until which it doesn't wait as long for it again.  */
 static struct {
@@ -369,6 +372,7 @@ static int lock_chains(const char path[PATH_MAX])
 		if (flock(fd, LOCK_EX | LOCK_NB) == 0) {
 			if (is_held)
 				held_directory.end = 0;
+			chains_are_locked = true;
 			return fd;
 		}
 		if (errno != EWOULDBLOCK && errno != EINTR)
@@ -390,8 +394,11 @@ static int lock_chains(const char path[PATH_MAX])
 
 static void unlock_chains(int fd)
 {
-	if (fd >= 0)
-		close(fd);
+	if (fd < 0)
+		return;
+
+	close(fd);
+	chains_are_locked = false;
 }
 
 /**
@@ -529,29 +536,6 @@ static int name_link_count(const char final[PATH_MAX], int link_count, char new_
 }
 
 /**
- * Rename the final file @final to @new_final, its name for another link
- * count, c.f. name_link_count().  rename(2) replaces whatever is in the
- * way: what's left of a broken chain -- a new one only checks the name
- * it gets for 2 links -- or a file the tracee named like that, which
- * was lost.  This function returns -EEXIST if there's one, -errno if
- * another error occured, otherwise 0.
- */
-static int rename_final(const char final[PATH_MAX], const char new_final[PATH_MAX])
-{
-	struct stat statl;
-
-	if (l2s_lstat(new_final, &statl) == 0)
-		return -EEXIST;
-	if (errno != ENOENT)
-		return errno > 0 ? -errno : -EEXIST;
-
-	if (l2s_rename(final, new_final) < 0)
-		return -errno;
-
-	return 0;
-}
-
-/**
  * Tell whether @link -- a host path -- is the intermediate that points
  * to @final, a file this extension has moved into the l2s directory,
  * that is, whether they are named "<PREFIX><name><NNNN>" and
@@ -645,6 +629,74 @@ static int replace_symlink(const char path[PATH_MAX], const char target[PATH_MAX
 }
 
 /**
+ * Tell whether the symbolic link @path -- a host path -- is one that
+ * replace_symlink() has left because PRoot was killed.  The names of
+ * intermediates end with 4 digits, no other link is named like that.
+ */
+static bool is_temporary_link(const char path[PATH_MAX])
+{
+	char target[PATH_MAX];
+	const char *name;
+	int number;
+	int pid;
+	char end;
+
+	name = strrchr(path, '/');
+	if (name == NULL || sscanf(name, "/" PREFIX "repair.%d.%2d%c", &pid, &number, &end) != 2)
+		return false;
+
+	if (my_readlink(path, target) < 0)
+		return false;
+
+	name = strrchr(target, '/');
+	return name != NULL && strncmp(name + 1, PREFIX, strlen(PREFIX)) == 0;
+}
+
+/**
+ * Give @final, the file of the chain of @intermediate, the name that
+ * records @link_count, and have @intermediate point to it.
+ *
+ * PRoot can be killed between these two steps -- Android does it when it
+ * is short of memory -- and another PRoot can look for the file then:
+ * c.f. repair_intermediate().
+ *
+ * This function returns -EEXIST if there's something else at the new
+ * name, that rename(2) would replace -- what's left of a broken chain,
+ * since a new one only checks the name it gets for 2 links, or a file
+ * the tracee named like that -- -errno if another error occured,
+ * otherwise 0.
+ */
+static int set_link_count(Tracee *tracee, const char intermediate[PATH_MAX],
+			const char final[PATH_MAX], int link_count)
+{
+	char new_final[PATH_MAX];
+	struct stat statl;
+	int status;
+
+	status = name_link_count(final, link_count, new_final);
+	if (status < 0)
+		return status;
+
+	if (l2s_lstat(new_final, &statl) == 0)
+		return -EEXIST;
+	if (errno != ENOENT)
+		return -errno;
+
+	if (l2s_rename(final, new_final) < 0)
+		return -errno;
+
+	status = notify_extensions(tracee, LINK2SYMLINK_RENAME, (intptr_t) final, (intptr_t) new_final);
+	if (status >= 0)
+		status = replace_symlink(intermediate, new_final);
+
+	/* Otherwise all the names of the file would be dangling.  */
+	if (status < 0 && l2s_rename(new_final, final) == 0)
+		(void) notify_extensions(tracee, LINK2SYMLINK_RENAME, (intptr_t) new_final, (intptr_t) final);
+
+	return status;
+}
+
+/**
  * The intermediates that were looked for in vain, c.f.
  * find_moved_intermediate(): the faked hard links that point to them
  * are dangling for good -- their chain was removed along with the
@@ -687,29 +739,85 @@ static void remember_lost_intermediate(const char *intermediate)
 }
 
 /**
- * Copy in @moved the host path of the final file the intermediate
- * @intermediate pointed to at @final, a path that is gone, once their
- * directory was renamed: they are always next to each other.  This
+ * Copy in @final the host path the file of the chain of @intermediate
+ * has for @link_count links: they are always next to each other.  This
  * function returns false if it isn't there.
+ */
+static bool find_final(const char intermediate[PATH_MAX], int link_count, char final[PATH_MAX])
+{
+	struct stat statl;
+	int status;
+
+	status = snprintf(final, PATH_MAX, "%s.%04d", intermediate, link_count);
+	if (status < 0 || status >= PATH_MAX)
+		return false;
+
+	return l2s_lstat(final, &statl) == 0 && !S_ISLNK(statl.st_mode);
+}
+
+/**
+ * Copy in @moved the host path of the final file the intermediate
+ * @intermediate pointed to at @final, a path that is gone: their
+ * directory was renamed, or a set_link_count() was interrupted.  The
+ * count differs by one then, or by a few more when several PRoots
+ * changed it without the lock.  This function returns false if the file
+ * isn't there, or if two of them are equally close.
  */
 static bool find_moved_final(const char intermediate[PATH_MAX], const char final[PATH_MAX],
 			char moved[PATH_MAX])
 {
-	const char *final_name;
-	const char *slash;
+	char lower[PATH_MAX];
+	int link_count = get_link_count(final);
+	bool is_higher;
+	bool is_lower;
+	int i;
+
+	if (find_final(intermediate, link_count, moved))
+		return true;
+
+	for (i = 1; i <= 4; i++) {
+		is_higher = find_final(intermediate, link_count + i, moved);
+		is_lower = find_final(intermediate, link_count - i, lower);
+		if (is_lower)
+			strcpy(moved, lower);
+		if (is_higher || is_lower)
+			return is_higher != is_lower;
+	}
+
+	return false;
+}
+
+/**
+ * Point @intermediate to where its file is now, c.f. find_moved_final(),
+ * if it isn't at @final, its current content, and copy this new path in
+ * @final.
+ */
+static void repair_intermediate(const char intermediate[PATH_MAX], char final[PATH_MAX])
+{
+	char content[PATH_MAX];
+	char moved[PATH_MAX];
 	struct stat statl;
-	int status;
+	int lock = -1;
 
-	slash = strrchr(intermediate, '/');
-	final_name = strrchr(final, '/');
-	if (slash == NULL || final_name == NULL)
-		return false;
+	if (l2s_lstat(final, &statl) == 0 || (errno != ENOENT && errno != ENOTDIR))
+		return;
 
-	status = snprintf(moved, PATH_MAX, "%.*s%s", (int) (slash - intermediate), intermediate, final_name);
-	if (status < 0 || status >= PATH_MAX)
-		return false;
+	/* Another PRoot may be changing the count right now, look again
+	 * once it is done.  */
+	if (!chains_are_locked)
+		lock = lock_chains(intermediate);
 
-	return l2s_lstat(moved, &statl) == 0 && !S_ISLNK(statl.st_mode);
+	if (   my_readlink(intermediate, content) == 0
+	    && is_intermediate_of(intermediate, content)
+	    && find_moved_final(intermediate, content, moved)) {
+		/* Without the lock, the file may already have another
+		 * name.  */
+		if (chains_are_locked && strcmp(moved, content) != 0)
+			(void) replace_symlink(intermediate, moved);
+		strcpy(final, moved);
+	}
+
+	unlock_chains(lock);
 }
 
 /**
@@ -792,14 +900,14 @@ static bool find_moved_intermediate(const char link[PATH_MAX], const char interm
 /**
  * Point the faked hard link -- or the intermediate -- @path, a host
  * path, to where what it points to is now, if a directory was renamed
- * since, c.f. find_moved_intermediate() and find_moved_final(), and copy
- * this new path in @target, its current content.  They record absolute
- * host paths, so "mv dir newdir" left every faked hard link in it
- * dangling, unless PROOT_L2S_DIR was set: the data was out of reach,
- * and its chain was taken for a broken one.  The new path is used even
- * when @path can't be updated, a directory that isn't writable
- * typically.  The faked hard links that were not moved along with their
- * chain are left dangling.
+ * since, c.f. find_moved_intermediate(), or if its file was, c.f.
+ * repair_intermediate(), and copy this new path in @target, its current
+ * content.  They record absolute host paths, so "mv dir newdir" left
+ * every faked hard link in it dangling, unless PROOT_L2S_DIR was set:
+ * the data was out of reach, and its chain was taken for a broken one.
+ * The new path is used even when @path can't be updated, a directory
+ * that isn't writable typically.  The faked hard links that were not
+ * moved along with their chain are left dangling.
  */
 static void repair_chain_link(const char path[PATH_MAX], char target[PATH_MAX])
 {
@@ -811,9 +919,13 @@ static void repair_chain_link(const char path[PATH_MAX], char target[PATH_MAX])
 	if (name == NULL || strncmp(name + 1, PREFIX, strlen(PREFIX)) != 0)
 		return;
 
-	/* Nothing to check for the usual chains -- next to the link,
-	 * and the intermediate next to its final file -- nor for the
-	 * ones in the l2s directory.  */
+	if (is_intermediate_of(path, target)) {
+		repair_intermediate(path, target);
+		return;
+	}
+
+	/* Nothing to check for the usual links -- next to their
+	 * intermediate -- nor for the ones into the l2s directory.  */
 	if (have_same_directory_name(path, target))
 		return;
 
@@ -825,18 +937,12 @@ static void repair_chain_link(const char path[PATH_MAX], char target[PATH_MAX])
 	if (l2s_lstat(target, &statl) == 0 || (errno != ENOENT && errno != ENOTDIR))
 		return;
 
-	if (is_intermediate_of(path, target)) {
-		if (!find_moved_final(path, target, moved))
-			return;
-	}
-	else {
-		if (is_lost_intermediate(target))
-			return;
+	if (is_lost_intermediate(target))
+		return;
 
-		if (!find_moved_intermediate(path, target, moved)) {
-			remember_lost_intermediate(target);
-			return;
-		}
+	if (!find_moved_intermediate(path, target, moved)) {
+		remember_lost_intermediate(target);
+		return;
 	}
 
 	(void) replace_symlink(path, moved);
@@ -1072,7 +1178,8 @@ static bool is_final_file(const char path[PATH_MAX])
  * other, next to it: otherwise the chain is broken -- its other half
  * was removed, or the directory was renamed since the intermediate
  * recorded its path -- and what's left of it is shown to the tracee,
- * that has no other way to remove it.
+ * that has no other way to remove it.  What an interrupted change of a
+ * chain has left is internal too, c.f. is_temporary_link().
  */
 static bool is_internal_file(const char path[PATH_MAX], unsigned char type)
 {
@@ -1092,6 +1199,9 @@ static bool is_internal_file(const char path[PATH_MAX], unsigned char type)
 
 	if (type != DT_LNK)
 		return is_final_file(path);
+
+	if (is_temporary_link(path))
+		return true;
 
 	/* An intermediate points to its own name followed by the link
 	 * count of its file.  */
@@ -1423,7 +1533,6 @@ static int move_and_symlink_locked_path(Tracee *tracee, Reg sysarg, Reg link_tar
 	char intermediate[PATH_MAX];
 	char new_intermediate[PATH_MAX];
 	char final[PATH_MAX];
-	char new_final[PATH_MAX];
 	char * name;
 	struct stat statl;
 	ssize_t size;
@@ -1631,28 +1740,13 @@ static int move_and_symlink_locked_path(Tracee *tracee, Reg sysarg, Reg link_tar
 		if (link_count >= MAX_LINK_COUNT)
 			return -EMLINK;
 
-		status = name_link_count(final, link_count + 1, new_final);
-		if (status < 0)
-			return status;
-
 		/* The count can't be recorded when its name is taken:
 		 * the file can't get one more link, then.  */
-		status = rename_final(final, new_final);
+		status = set_link_count(tracee, intermediate, final, link_count + 1);
 		if (status == -EEXIST)
 			return -EMLINK;
 		if (status < 0)
 			return status;
-		status = notify_extensions(tracee, LINK2SYMLINK_RENAME, (intptr_t) final, (intptr_t) new_final);
-		if (status < 0)
-			return status;
-		strcpy(final, new_final);
-		/* Symlink the intermediate to the final file.  */
-		status = l2s_unlink(intermediate);
-		if (status < 0)
-			return -errno;
-		status = l2s_symlink(final, intermediate);
-		if (status < 0)
-			return -errno;
 	}
 
 	/* Perform symlink() operation within PRoot.  */
@@ -1729,7 +1823,6 @@ static int decrement_intermediate_count(Tracee *tracee, const char original[PATH
 					const char intermediate[PATH_MAX])
 {
 	char final[PATH_MAX];
-	char new_final[PATH_MAX];
 	int status;
 	int link_count;
 
@@ -1746,34 +1839,16 @@ static int decrement_intermediate_count(Tracee *tracee, const char original[PATH
 
 	/* Check if it is or is not the last link to delete */
 	if (link_count > 0) {
-		status = name_link_count(final, link_count, new_final);
-		if (status < 0)
-			return status;
-
 		/* Nor can a lower count: the one recorded is then too
 		 * high, which only keeps the file longer.  */
-		status = rename_final(final, new_final);
+		status = set_link_count(tracee, intermediate, final, link_count);
 		if (status == -EEXIST) {
-			VERBOSE(tracee, 1, "link2symlink: \"%s\" is in the way, the count of \"%s\" is left as is",
-				new_final, final);
+			VERBOSE(tracee, 1, "link2symlink: a file is in the way, the count of \"%s\" is left as is",
+				final);
 			return 0;
 		}
 		if (status < 0)
 			return status;
-		status = notify_extensions(tracee, LINK2SYMLINK_RENAME, (intptr_t) final, (intptr_t) new_final);
-		if (status < 0)
-			return status;
-
-		strcpy(final, new_final);
-
-		/* Symlink the intermediate to the final file.  */
-		status = l2s_unlink(intermediate);
-		if (status < 0)
-			return -errno;
-
-		status = l2s_symlink(final, intermediate);
-		if (status < 0)
-			return -errno;
 	} else {
 		/* If it is the last, delete the intermediate and final */
 		status = l2s_unlink(intermediate);
