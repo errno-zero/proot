@@ -444,6 +444,66 @@ static void restore_modes(Config *config)
 }
 
 /**
+ * Restore the mode the chmod(2) @tracee is about to make asks for,
+ * instead of the previous one, if the permissions of its target were
+ * relaxed.  This is known only once the path is translated: it may lead
+ * through the target itself, "." and "dir/." do for instance.
+ */
+static void restore_requested_mode(const Tracee *tracee, const Config *config)
+{
+	char path[PATH_MAX];
+	ModifiedNode *node;
+	struct stat target;
+	Reg path_sysarg;
+	Reg mode_sysarg;
+	int flags = 0;
+	int status;
+
+	if (config->modified_nodes == NULL)
+		return;
+
+	switch (get_sysnum(tracee, ORIGINAL)) {
+	case PR_chmod:
+		path_sysarg = SYSARG_1;
+		mode_sysarg = SYSARG_2;
+		break;
+
+	case PR_fchmodat2:
+		flags = peek_reg(tracee, ORIGINAL, SYSARG_4);
+		/* Fall through.  */
+	case PR_fchmodat:
+		path_sysarg = SYSARG_2;
+		mode_sysarg = SYSARG_3;
+		break;
+
+	default:
+		return;
+	}
+
+	/* This path is empty when chmod(2) is about a descriptor.  */
+	if (get_sysarg_path(tracee, path, path_sysarg) <= 0 || path[0] == '\0')
+		return;
+
+	/* The mode of a symlink can't be changed: with
+	 * AT_SYMLINK_NOFOLLOW the syscall fails with EOPNOTSUPP and
+	 * leaves everything as is, its target included.  */
+	status = ((flags & AT_SYMLINK_NOFOLLOW) != 0 ? lstat(path, &target) : stat(path, &target));
+	if (status < 0)
+		return;
+
+	for (node = config->modified_nodes; node != NULL; node = node->next) {
+		struct stat statl;
+
+		/* fstat(2) refuses the descriptors opened with O_PATH
+		 * before Linux 3.6.  */
+		if (   fstatat(node->fd, "", &statl, AT_EMPTY_PATH) == 0
+		    && statl.st_dev == target.st_dev
+		    && statl.st_ino == target.st_ino)
+			node->mode = peek_reg(tracee, ORIGINAL, mode_sysarg);
+	}
+}
+
+/**
  * Force permissions of @path to "rwx" during the path translation of
  * current @tracee's syscall, in order to simulate CAP_DAC_OVERRIDE.
  * The original permissions are restored by restore_modes() once this
@@ -486,42 +546,9 @@ static void override_permissions(Tracee *tracee, Config *config, const char *pat
 	if (new_mode == (perms.st_mode & (S_IRWXU | S_IRWXG | S_IRWXO)))
 		return;
 
-	/* Not in tracee->ctx, it doesn't always last until the syscall is
-	 * executed: some kernels report one more stop before, and so does
-	 * PRoot to the ptracer of @tracee.  */
-	node = talloc_zero(config, ModifiedNode);
-	if (node == NULL)
-		return;
-
-	if (!is_final) {
-		/* Restore the previous mode of any non final components.  */
-		node->mode = perms.st_mode;
-	}
-	else {
+	/* For stat syscalls: don't touch the mode of the final component.  */
+	if (is_final) {
 		switch (get_sysnum(tracee, ORIGINAL)) {
-		/* For chmod syscalls: restore the new mode of the final component.  */
-		case PR_chmod:
-			node->mode = peek_reg(tracee, ORIGINAL, SYSARG_2);
-			break;
-
-		case PR_fchmodat:
-			node->mode = peek_reg(tracee, ORIGINAL, SYSARG_3);
-			break;
-
-		case PR_fchmodat2:
-			/* The mode of a symlink can't be changed: with
-			 * AT_SYMLINK_NOFOLLOW the syscall fails with EOPNOTSUPP
-			 * and leaves everything as is.  Don't hand the new mode
-			 * over to the target of the symlink, which is the file
-			 * stat(2) above looked at; restore its previous mode.  */
-			if ((peek_reg(tracee, ORIGINAL, SYSARG_4) & AT_SYMLINK_NOFOLLOW) != 0
-			    && S_ISLNK(access->lstat->st_mode))
-				node->mode = perms.st_mode;
-			else
-				node->mode = peek_reg(tracee, ORIGINAL, SYSARG_3);
-			break;
-
-		/* For stat syscalls: don't touch the mode of the final component.  */
 		case PR_fstatat64:
 		case PR_lstat:
 		case PR_lstat64:
@@ -535,13 +562,19 @@ static void override_permissions(Tracee *tracee, Config *config, const char *pat
 		case PR_statx:
 			return;
 
-		/* Otherwise: restore the previous mode of the final component.  */
 		default:
-			node->mode = perms.st_mode;
 			break;
 		}
 	}
 
+	/* Not in tracee->ctx, it doesn't always last until the syscall is
+	 * executed: some kernels report one more stop before, and so does
+	 * PRoot to the ptracer of @tracee.  */
+	node = talloc_zero(config, ModifiedNode);
+	if (node == NULL)
+		return;
+
+	node->mode = perms.st_mode;
 	node->fd = open(path, O_PATH | O_CLOEXEC);
 	if (node->fd < 0) {
 		/* Keep only consistent nodes.  */
@@ -1572,6 +1605,10 @@ int fake_id0_callback(Extension *extension, ExtensionEvent event, intptr_t data1
 	case SYSCALL_ENTER_END: {
 		Tracee *tracee = TRACEE(extension);
 		Config *config = talloc_get_type_abort(extension->config, Config);
+
+		/* No mode is changed if the translation failed.  */
+		if ((int) data1 >= 0)
+			restore_requested_mode(tracee, config);
 
 		return handle_sysenter_end(tracee, config);
 	}
