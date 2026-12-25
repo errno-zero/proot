@@ -25,6 +25,7 @@
 #include <errno.h>       /* E*, */
 #include <stdio.h>       /* FILE, fopen(3), fgets(3), sscanf(3), fclose(3), */
 #include <fcntl.h>       /* O_PATH, */
+#include <sys/queue.h>   /* LIST_*, */
 #include <sys/stat.h>    /* chmod(2), stat(2) */
 #include <sys/types.h>   /* uid_t, gid_t, get*id(2), */
 #include <unistd.h>      /* get*id(2),  */
@@ -312,9 +313,31 @@ static bool is_16bit_id_syscall(const Tracee *tracee, Sysnum sysnum)
 	return 0;							\
 } while (0)
 
-typedef struct modified_node {
+/* A file whose permissions are relaxed for the duration of the syscalls
+ * that need it.  There's only one per file, whatever the number of
+ * tracees: its permissions are the same for all of them.  */
+typedef struct shared_file {
+	/* Opened with O_PATH, hence the inode can't be reused.  */
 	int fd;
+	dev_t device;
+	ino_t inode;
+
+	/* The mode this file is supposed to have, and the permissions it
+	 * was granted in addition.  */
 	mode_t mode;
+	mode_t granted;
+
+	/* Number of ModifiedNode that refer to this file.  */
+	size_t nb_users;
+
+	LIST_ENTRY(shared_file) link;
+} SharedFile;
+
+static LIST_HEAD(shared_files, shared_file) shared_files = LIST_HEAD_INITIALIZER(shared_files);
+
+/* A file the current syscall of a tracee uses.  */
+typedef struct modified_node {
+	SharedFile *file;
 	struct modified_node *next;
 } ModifiedNode;
 
@@ -413,21 +436,124 @@ static FilteredSysnum filtered_sysnums[] = {
 };
 
 /**
- * Restore the @node->mode of the file @node->fd refers to.  The path it
- * was found at can't be used: once the syscall is done, it may lead
- * nowhere, or to another file, rename(2) does both.
- *
- * Note: this is a Talloc destructor.
+ * Change the mode of @file to @mode.  The path it was found at can't be
+ * used: once the syscall is done, it may lead nowhere, or to another
+ * file, rename(2) does both.
  */
-static int restore_mode(ModifiedNode *node)
+static int change_mode(const SharedFile *file, mode_t mode)
 {
 	char path[64];
 
 	/* fchmod(2) refuses the descriptors opened with O_PATH.  */
-	snprintf(path, sizeof(path), "/proc/self/fd/%d", node->fd);
-	(void) chmod(path, node->mode);
-	(void) close(node->fd);
+	snprintf(path, sizeof(path), "/proc/self/fd/%d", file->fd);
+	return chmod(path, mode & 07777);
+}
+
+/**
+ * Return the shared file @statl is about, or NULL.
+ */
+static SharedFile *find_shared_file(const struct stat *statl)
+{
+	SharedFile *file;
+
+	LIST_FOREACH(file, &shared_files, link) {
+		if (file->device == statl->st_dev && file->inode == statl->st_ino)
+			return file;
+	}
+
+	return NULL;
+}
+
+/**
+ * Stop using @node->file.  Only its last user restores its mode, the
+ * syscalls of the other ones would fail otherwise.
+ *
+ * Note: this is a Talloc destructor.
+ */
+static int release_file(ModifiedNode *node)
+{
+	SharedFile *file = node->file;
+
+	if (--file->nb_users > 0)
+		return 0;
+
+	if (file->granted != 0)
+		(void) change_mode(file, file->mode);
+
+	LIST_REMOVE(file, link);
+	(void) close(file->fd);
+	TALLOC_FREE(file);
 	return 0;
+}
+
+/**
+ * Use the file @path leads to until the current syscall of the tracee
+ * @config belongs to is done.  This function returns NULL if an error
+ * occured, otherwise this file, and its status in @statl.
+ */
+static SharedFile *use_file(Config *config, const char *path, int flags, struct stat *statl)
+{
+	ModifiedNode *node;
+	SharedFile *file;
+	int fd;
+
+	/* Look at the status of the very file that was opened, @path may
+	 * lead to another one at any time.  */
+	fd = open(path, O_PATH | O_CLOEXEC | flags);
+	if (fd < 0)
+		return NULL;
+
+	/* Not in tracee->ctx, it doesn't always last until the syscall is
+	 * executed: some kernels report one more stop before, and so does
+	 * PRoot to the ptracer of the tracee.  */
+	node = talloc_zero(config, ModifiedNode);
+	if (node == NULL)
+		goto error;
+
+	/* fstat(2) refuses the descriptors opened with O_PATH before
+	 * Linux 3.6.  */
+	if (fstatat(fd, "", statl, AT_EMPTY_PATH) < 0)
+		goto error;
+
+	file = find_shared_file(statl);
+	if (file != NULL)
+		(void) close(fd);
+	else {
+		file = talloc_zero(NULL, SharedFile);
+		if (file == NULL)
+			goto error;
+
+		file->fd = fd;
+		file->device = statl->st_dev;
+		file->inode = statl->st_ino;
+		file->mode = statl->st_mode;
+		LIST_INSERT_HEAD(&shared_files, file, link);
+	}
+
+	file->nb_users++;
+	node->file = file;
+	talloc_set_destructor(node, release_file);
+
+	node->next = config->modified_nodes;
+	config->modified_nodes = node;
+
+	return file;
+
+error:
+	TALLOC_FREE(node);
+	(void) close(fd);
+	return NULL;
+}
+
+/**
+ * Stop using the file use_file() has returned the last.
+ */
+static void release_last_file(Config *config)
+{
+	ModifiedNode *node = config->modified_nodes;
+
+	config->modified_nodes = node->next;
+	TALLOC_FREE(node);
 }
 
 /**
@@ -435,12 +561,8 @@ static int restore_mode(ModifiedNode *node)
  */
 static void restore_modes(Config *config)
 {
-	while (config->modified_nodes != NULL) {
-		ModifiedNode *node = config->modified_nodes;
-
-		config->modified_nodes = node->next;
-		TALLOC_FREE(node);
-	}
+	while (config->modified_nodes != NULL)
+		release_last_file(config);
 }
 
 /**
@@ -449,17 +571,17 @@ static void restore_modes(Config *config)
  * relaxed.  This is known only once the path is translated: it may lead
  * through the target itself, "." and "dir/." do for instance.
  */
-static void restore_requested_mode(const Tracee *tracee, const Config *config)
+static void restore_requested_mode(const Tracee *tracee)
 {
 	char path[PATH_MAX];
-	ModifiedNode *node;
+	SharedFile *file;
 	struct stat target;
 	Reg path_sysarg;
 	Reg mode_sysarg;
 	int flags = 0;
 	int status;
 
-	if (config->modified_nodes == NULL)
+	if (LIST_EMPTY(&shared_files))
 		return;
 
 	switch (get_sysnum(tracee, ORIGINAL)) {
@@ -491,16 +613,9 @@ static void restore_requested_mode(const Tracee *tracee, const Config *config)
 	if (status < 0)
 		return;
 
-	for (node = config->modified_nodes; node != NULL; node = node->next) {
-		struct stat statl;
-
-		/* fstat(2) refuses the descriptors opened with O_PATH
-		 * before Linux 3.6.  */
-		if (   fstatat(node->fd, "", &statl, AT_EMPTY_PATH) == 0
-		    && statl.st_dev == target.st_dev
-		    && statl.st_ino == target.st_ino)
-			node->mode = peek_reg(tracee, ORIGINAL, mode_sysarg);
-	}
+	file = find_shared_file(&target);
+	if (file != NULL)
+		file->mode = peek_reg(tracee, ORIGINAL, mode_sysarg);
 }
 
 /**
@@ -572,9 +687,11 @@ static void override_permissions(Tracee *tracee, Config *config, const char *pat
 				const HostPathAccess *access)
 {
 	bool is_final = access->is_final;
-	ModifiedNode *node;
+	const SharedFile *shared_file;
+	SharedFile *file;
 	struct stat perms;
-	mode_t new_mode;
+	mode_t needed;
+	mode_t mode;
 	int status;
 
 	/* Get the meta-data: stat(2) can't succeed where lstat(2)
@@ -591,21 +708,24 @@ static void override_permissions(Tracee *tracee, Config *config, const char *pat
 	else
 		perms = *access->lstat;
 
-	/* Copy the current permissions */
-	new_mode = perms.st_mode & (S_IRWXU | S_IRWXG | S_IRWXO);
-
 	/* Everything has to be readable, but writable only if the syscall
 	 * may need it: the other processes see each change.  */
-	new_mode |= S_IRUSR;
+	needed = S_IRUSR;
 	if (!is_reading(tracee))
-		new_mode |= S_IWUSR;
+		needed |= S_IWUSR;
 
 	/* Always add 'x' bit to directories */
 	if (S_ISDIR(perms.st_mode))
-		new_mode |= S_IXUSR;
+		needed |= S_IXUSR;
 
-	/* Patch the permissions only if needed.  */
-	if (new_mode == (perms.st_mode & (S_IRWXU | S_IRWXG | S_IRWXO)))
+	/* Patch the permissions only if needed.  Don't count on the ones
+	 * that were granted to another tracee, its syscall may be done
+	 * first.  */
+	mode = perms.st_mode;
+	shared_file = find_shared_file(&perms);
+	if (shared_file != NULL)
+		mode &= shared_file->mode;
+	if ((mode & needed) == needed)
 		return;
 
 	/* For stat syscalls: don't touch the mode of the final component.
@@ -648,28 +768,19 @@ static void override_permissions(Tracee *tracee, Config *config, const char *pat
 	 * whatever the syscall is.  Another PRoot may otherwise find only
 	 * a part of those it needs, and take this relaxed mode for the
 	 * original one, that is, the one to restore.  */
-	new_mode |= S_IWUSR;
+	needed |= S_IWUSR;
 
-	/* Not in tracee->ctx, it doesn't always last until the syscall is
-	 * executed: some kernels report one more stop before, and so does
-	 * PRoot to the ptracer of @tracee.  */
-	node = talloc_zero(config, ModifiedNode);
-	if (node == NULL)
+	file = use_file(config, path, 0, &perms);
+	if (file == NULL)
 		return;
 
-	node->mode = perms.st_mode;
-	node->fd = open(path, O_PATH | O_CLOEXEC);
-	if (node->fd < 0) {
-		/* Keep only consistent nodes.  */
-		TALLOC_FREE(node);
+	/* Nothing to restore if this file belongs to someone else.  */
+	if (   (perms.st_mode & needed) != needed
+	    && change_mode(file, perms.st_mode | needed) < 0) {
+		release_last_file(config);
 		return;
 	}
-
-	talloc_set_destructor(node, restore_mode);
-	node->next = config->modified_nodes;
-	config->modified_nodes = node;
-
-	(void) chmod(path, new_mode);
+	file->granted |= needed & ~file->mode;
 
 	/* The next stop of @tracee may be far away, if the exit stage is
 	 * skipped.  */
@@ -1691,7 +1802,7 @@ int fake_id0_callback(Extension *extension, ExtensionEvent event, intptr_t data1
 
 		/* No mode is changed if the translation failed.  */
 		if ((int) data1 >= 0)
-			restore_requested_mode(tracee, config);
+			restore_requested_mode(tracee);
 
 		return handle_sysenter_end(tracee, config);
 	}
