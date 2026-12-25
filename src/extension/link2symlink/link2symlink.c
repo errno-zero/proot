@@ -1239,6 +1239,38 @@ static bool is_internal_file(const char path[PATH_MAX], unsigned char type)
 }
 
 /**
+ * Same as is_internal_file(), for an entry of a listing the kernel has
+ * just made: the link count of its file may have changed since, or be
+ * about to change.  So look at it again once no PRoot is changing it.
+ * What is gone by then was a former name of the file.
+ */
+static bool is_internal_entry(const char path[PATH_MAX], unsigned char type)
+{
+	const char *name;
+	struct stat statl;
+	bool is_internal;
+	int lock;
+
+	name = strrchr(path, '/');
+	if (name == NULL || strncmp(name + 1, PREFIX, strlen(PREFIX)) != 0)
+		return false;
+
+	if (is_internal_file(path, type))
+		return true;
+
+	lock = lock_chains(path);
+
+	if (l2s_lstat(path, &statl) < 0)
+		is_internal = (errno == ENOENT);
+	else
+		is_internal = is_internal_file(path, DT_UNKNOWN);
+
+	unlock_chains(lock);
+
+	return is_internal;
+}
+
+/**
  * Tell whether the host path @link is named like the intermediate
  * @intermediate or one of the final files it may point to, next to it,
  * c.f. get_link_count(), that is, whether it is a name this extension
@@ -2182,6 +2214,40 @@ static int get_faked_hard_link_type(const Tracee *tracee, const char path[PATH_M
 }
 
 /**
+ * Same as get_faked_hard_link_type(), for an entry of a listing the
+ * kernel has just made, c.f. is_internal_entry().  This function returns
+ * DT_UNKNOWN if this link is gone, or was replaced: nothing tells what it
+ * was.
+ */
+static int get_entry_type(const Tracee *tracee, const char path[PATH_MAX])
+{
+	char intermediate[PATH_MAX];
+	int status;
+	int lock;
+
+	/* An ordinary symbolic link gives -EINVAL too.  Only ask once more
+	 * if it comes from readlink(2), which may have failed for this
+	 * entry or for the target of such a link.  */
+	errno = 0;
+	status = get_faked_hard_link_type(tracee, path);
+	if (   status == -EINVAL && errno == EINVAL
+	    && my_readlink(path, intermediate) == -EINVAL)
+		return DT_UNKNOWN;
+	if (status != -ENOENT && status != DT_LNK)
+		return status;
+
+	status = read_faked_hard_link(tracee, path, intermediate);
+	if (status < 0)
+		return DT_UNKNOWN;
+
+	lock = lock_chains(intermediate);
+	status = get_faked_hard_link_type(tracee, path);
+	unlock_chains(lock);
+
+	return status;
+}
+
+/**
  * Rewrite the listing the getdents(2) or getdents64(2) @tracee has just
  * performed:
  *
@@ -2304,10 +2370,10 @@ static int handle_getdents_exit(Tracee *tracee)
 
 			status = snprintf(path, PATH_MAX, "%s/%s", directory, name);
 			if (status >= 0 && status < PATH_MAX) {
-				if (is_internal_file(path, type))
+				if (is_internal_entry(path, type))
 					left_out = true;
 				else if (type == DT_LNK) {
-					status = get_faked_hard_link_type(tracee, path);
+					status = get_entry_type(tracee, path);
 					if (status >= 0 && status != DT_LNK)
 						new_type = status;
 				}
