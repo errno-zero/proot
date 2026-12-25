@@ -41,5 +41,7 @@ extern int restart_current_syscall_as_chained(Tracee *tracee);
 
 extern bool has_chained_syscalls(const Tracee *tracee);
 
+extern void repeat_syscall(Tracee *tracee);
+
 
 #endif /* CHAIN_H */

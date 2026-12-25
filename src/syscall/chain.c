@@ -205,3 +205,47 @@ int restart_current_syscall_as_chained(Tracee *tracee)
 					peek_reg(tracee, CURRENT, SYSARG_6),
 					true);
 }
+
+/**
+ * Have @tracee make the syscall whose exit stage is ending again if an
+ * extension asked for it, with @tracee->repeat_syscall.  Unlike the
+ * chained syscalls, this is a new syscall for PRoot: it is translated
+ * again from the arguments the tracee gave, and it has its own exit
+ * stage.  The result of the current one is dropped.
+ *
+ * This function has to be called once the extensions were notified, and
+ * before the registers are pushed.
+ */
+void repeat_syscall(Tracee *tracee)
+{
+	RegVersion requested;
+	word_t instr_pointer;
+
+	if (!tracee->repeat_syscall)
+		return;
+	tracee->repeat_syscall = false;
+
+	/* A chained syscall is about to be made instead.  It isn't in the
+	 * list anymore, chain_next_syscall() has just removed it, so
+	 * has_chained_syscalls() doesn't tell about it.  There's no list
+	 * at all once the chain is over.
+	 *
+	 * The tracer of this tracee expects the result of the syscall it
+	 * has seen the enter stage of.  */
+	if (tracee->chain.syscalls != NULL || tracee->as_ptracee.ptracer != NULL)
+		return;
+
+	/* The other arguments are about to be restored from there too,
+	 * see push_specific_regs().  */
+	requested = tracee->restore_original_regs_after_seccomp_event
+		? ORIGINAL_SECCOMP_REWRITE : ORIGINAL;
+
+	/* The result has overwritten either the first argument or the
+	 * syscall number, it depends on the architecture.  */
+	poke_reg(tracee, SYSARG_RESULT, peek_reg(tracee, requested, SYSARG_1));
+	poke_reg(tracee, SYSTRAP_NUM, peek_reg(tracee, requested, SYSARG_NUM));
+
+	/* Move the instruction pointer back to the original trap.  */
+	instr_pointer = peek_reg(tracee, CURRENT, INSTR_POINTER);
+	poke_reg(tracee, INSTR_POINTER, instr_pointer - get_systrap_size(tracee));
+}
