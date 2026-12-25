@@ -608,9 +608,24 @@ static void override_permissions(Tracee *tracee, Config *config, const char *pat
 	if (new_mode == (perms.st_mode & (S_IRWXU | S_IRWXG | S_IRWXO)))
 		return;
 
-	/* For stat syscalls: don't touch the mode of the final component.  */
+	/* For stat syscalls: don't touch the mode of the final component.
+	 * Nor when it is a file whose name only is about to change, this
+	 * takes permissions on its directory.  A directory has to be
+	 * writable to be moved into another one though, but not the one a
+	 * symlink leads to: it's the symlink that is moved.  */
 	if (is_final) {
 		switch (get_sysnum(tracee, ORIGINAL)) {
+		case PR_link:
+		case PR_linkat:
+		case PR_rename:
+		case PR_renameat:
+		case PR_renameat2:
+		case PR_unlink:
+		case PR_unlinkat:
+			if (S_ISDIR(access->lstat->st_mode))
+				break;
+			return;
+
 		case PR_fstatat64:
 		case PR_lstat:
 		case PR_lstat64:
