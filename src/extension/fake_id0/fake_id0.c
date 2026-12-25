@@ -313,9 +313,10 @@ static bool is_16bit_id_syscall(const Tracee *tracee, Sysnum sysnum)
 	return 0;							\
 } while (0)
 
-/* A file whose permissions are relaxed for the duration of the syscalls
- * that need it.  There's only one per file, whatever the number of
- * tracees: its permissions are the same for all of them.  */
+/* A file whose permissions are relaxed, or about to be changed by
+ * chmod(2), for the duration of the syscalls that use it.  There's only
+ * one per file, whatever the number of tracees: its permissions are the
+ * same for all of them.  */
 typedef struct shared_file {
 	/* Opened with O_PATH, hence the inode can't be reused.  */
 	int fd;
@@ -326,6 +327,9 @@ typedef struct shared_file {
 	 * was granted in addition.  */
 	mode_t mode;
 	mode_t granted;
+
+	/* Number of chmod(2) that were made on this file.  */
+	size_t nb_chmods;
 
 	/* Number of ModifiedNode that refer to this file.  */
 	size_t nb_users;
@@ -338,6 +342,12 @@ static LIST_HEAD(shared_files, shared_file) shared_files = LIST_HEAD_INITIALIZER
 /* A file the current syscall of a tracee uses.  */
 typedef struct modified_node {
 	SharedFile *file;
+
+	/* If this syscall is the chmod(2) number @chmod of this file, the
+	 * mode it was supposed to have before.  */
+	size_t chmod;
+	mode_t former_mode;
+
 	struct modified_node *next;
 } ModifiedNode;
 
@@ -566,35 +576,40 @@ static void restore_modes(Config *config)
 }
 
 /**
- * Restore the mode the chmod(2) @tracee is about to make asks for,
- * instead of the previous one, if the permissions of its target were
- * relaxed.  This is known only once the path is translated: it may lead
- * through the target itself, "." and "dir/." do for instance.
+ * Share the file the chmod(2) @tracee is about to make is for with the
+ * other tracees, and with its own path: this one may lead through the
+ * target itself, "." and "dir/." do for instance.  From now on, the mode
+ * to restore is the one it asks for, and the permissions that are granted
+ * right now remain until the syscalls that need them are done.  If it
+ * fails, forget_failed_chmod() goes back to the former mode.
  */
-static void restore_requested_mode(const Tracee *tracee)
+static void share_chmod_target(Tracee *tracee, Config *config)
 {
 	char path[PATH_MAX];
 	SharedFile *file;
-	struct stat target;
-	Reg path_sysarg;
+	struct stat statl;
+	bool is_descriptor = false;
 	Reg mode_sysarg;
 	int flags = 0;
-	int status;
+	int status = 0;
 
-	if (LIST_EMPTY(&shared_files))
-		return;
-
-	switch (get_sysnum(tracee, ORIGINAL)) {
+	switch (get_sysnum(tracee, CURRENT)) {
 	case PR_chmod:
-		path_sysarg = SYSARG_1;
+		status = get_sysarg_path(tracee, path, SYSARG_1);
+		mode_sysarg = SYSARG_2;
+		break;
+
+	case PR_fchmod:
+		is_descriptor = true;
 		mode_sysarg = SYSARG_2;
 		break;
 
 	case PR_fchmodat2:
-		flags = peek_reg(tracee, ORIGINAL, SYSARG_4);
+		flags = peek_reg(tracee, CURRENT, SYSARG_4);
 		/* Fall through.  */
 	case PR_fchmodat:
-		path_sysarg = SYSARG_2;
+		status = get_sysarg_path(tracee, path, SYSARG_2);
+		is_descriptor = (status >= 0 && path[0] == '\0' && (flags & AT_EMPTY_PATH) != 0);
 		mode_sysarg = SYSARG_3;
 		break;
 
@@ -602,20 +617,47 @@ static void restore_requested_mode(const Tracee *tracee)
 		return;
 	}
 
-	/* This path is empty when chmod(2) is about a descriptor.  */
-	if (get_sysarg_path(tracee, path, path_sysarg) <= 0 || path[0] == '\0')
+	if (is_descriptor)
+		snprintf(path, sizeof(path), "/proc/%d/fd/%d", tracee->pid,
+			(int) peek_reg(tracee, CURRENT, SYSARG_1));
+	else if (status < 0 || path[0] == '\0')
 		return;
 
 	/* The mode of a symlink can't be changed: with
 	 * AT_SYMLINK_NOFOLLOW the syscall fails with EOPNOTSUPP and
 	 * leaves everything as is, its target included.  */
-	status = ((flags & AT_SYMLINK_NOFOLLOW) != 0 ? lstat(path, &target) : stat(path, &target));
-	if (status < 0)
+	file = use_file(config, path, !is_descriptor && (flags & AT_SYMLINK_NOFOLLOW) != 0
+				? O_NOFOLLOW : 0, &statl);
+	if (file == NULL)
 		return;
 
-	file = find_shared_file(&target);
-	if (file != NULL)
-		file->mode = peek_reg(tracee, ORIGINAL, mode_sysarg);
+	config->modified_nodes->chmod = ++file->nb_chmods;
+	config->modified_nodes->former_mode = file->mode;
+
+	file->mode = peek_reg(tracee, CURRENT, mode_sysarg);
+	if ((file->granted & ~file->mode) != 0)
+		poke_reg(tracee, mode_sysarg, file->mode | file->granted);
+}
+
+/**
+ * Forget the mode share_chmod_target() has recorded, if the chmod(2)
+ * @tracee has just made failed.
+ */
+static void forget_failed_chmod(const Tracee *tracee, const Config *config)
+{
+	const ModifiedNode *node = config->modified_nodes;
+
+	/* Another chmod(2) of this file may have started meanwhile, its
+	 * mode is the one that counts.  */
+	if (node == NULL || node->chmod == 0 || node->chmod != node->file->nb_chmods)
+		return;
+
+	/* The result isn't an error code if an outer seccomp policy has
+	 * blocked the syscall, see is_statx_canceled().  */
+	if (   tracee->status < 0
+	    || tracee->sysexit_from_sigsys
+	    || (int) peek_reg(tracee, CURRENT, SYSARG_RESULT) != 0)
+		node->file->mode = node->former_mode;
 }
 
 /**
@@ -724,7 +766,7 @@ static void override_permissions(Tracee *tracee, Config *config, const char *pat
 	mode = perms.st_mode;
 	shared_file = find_shared_file(&perms);
 	if (shared_file != NULL)
-		mode &= shared_file->mode;
+		mode &= shared_file->mode & ~shared_file->granted;
 	if ((mode & needed) == needed)
 		return;
 
@@ -780,7 +822,10 @@ static void override_permissions(Tracee *tracee, Config *config, const char *pat
 		release_last_file(config);
 		return;
 	}
-	file->granted |= needed & ~file->mode;
+
+	/* The mode a chmod(2) in progress asks for may have what was just
+	 * added, but this has to be taken back if it fails.  */
+	file->granted |= needed & ~(file->mode & perms.st_mode);
 
 	/* The next stop of @tracee may be far away, if the exit stage is
 	 * skipped.  */
@@ -1799,12 +1844,13 @@ int fake_id0_callback(Extension *extension, ExtensionEvent event, intptr_t data1
 	case SYSCALL_ENTER_END: {
 		Tracee *tracee = TRACEE(extension);
 		Config *config = talloc_get_type_abort(extension->config, Config);
+		int status = handle_sysenter_end(tracee, config);
 
 		/* No mode is changed if the translation failed.  */
-		if ((int) data1 >= 0)
-			restore_requested_mode(tracee);
+		if ((int) data1 >= 0 && status >= 0)
+			share_chmod_target(tracee, config);
 
-		return handle_sysenter_end(tracee, config);
+		return status;
 	}
 
 #ifdef USERLAND
@@ -1859,6 +1905,7 @@ int fake_id0_callback(Extension *extension, ExtensionEvent event, intptr_t data1
 		Tracee *tracee = TRACEE(extension);
 		Config *config = talloc_get_type_abort(extension->config, Config);
 
+		forget_failed_chmod(tracee, config);
 		restore_modes(config);
 		return handle_sysexit_start(tracee, config);
 	}

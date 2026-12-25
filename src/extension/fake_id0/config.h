@@ -33,7 +33,8 @@ typedef struct {
 	bool keep_caps;
 
 	/* The files whose permissions are relaxed for the current syscall,
-	 * the last one first, see override_permissions().  */
+	 * or that it is about to change the mode of, the last one first, see
+	 * override_permissions() and share_chmod_target().  */
 	struct modified_node *modified_nodes;
 
 #ifdef USERLAND
