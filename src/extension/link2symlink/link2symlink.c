@@ -5,6 +5,7 @@
 #include <string.h>    /* str*, strrchr, strcat, strcpy, strncpy, strncmp */
 #include <sys/types.h> /* lstat(2), */
 #include <sys/stat.h>  /* lstat(2), */
+#include <sys/file.h>  /* flock(2), */
 #include <sys/ptrace.h>/* PTRACE_SYSCALL, */
 #include <errno.h>     /* E*, */
 #include <limits.h>    /* PATH_MAX, */
@@ -13,6 +14,7 @@
 #include <stddef.h>    /* offsetof(), */
 #include <stdint.h>    /* uint*_t, */
 #include <dirent.h>    /* DT_LNK, IFTODT, */
+#include <time.h>      /* clock_gettime(2), */
 #include <talloc.h>    /* talloc_*, */
 
 #include "cli/note.h"
@@ -299,6 +301,97 @@ static int l2s_rename(const char *old_path, const char *new_path)
 	 * l2s directory -- the file being moved into it, typically.  */
 	return renameat(old_dir_fd < 0 ? AT_FDCWD : old_dir_fd, old_name,
 			new_dir_fd < 0 ? AT_FDCWD : new_dir_fd, new_name);
+}
+
+/* The last directory lock_chains() has waited for in vain, and the time
+ * until which it doesn't wait as long for it again.  */
+static struct {
+	dev_t device;
+	ino_t inode;
+	time_t end;
+} held_directory;
+
+/**
+ * Lock the chains that are kept in the directory of @path, a host path.
+ * A change of a link count takes several steps, and other PRoot
+ * processes may use the same rootfs: two of them that changed the count
+ * of the same file at the same time lost one of these changes, or the
+ * file itself.
+ *
+ * PRoot never waits for anything while it holds this lock.  A tracee can
+ * hold it for as long as it wants though, with flock(1) on this
+ * directory, and it may even need PRoot to go on: this function gives up
+ * after 1000 attempts.  This usually takes 0.2 seconds, but longer if
+ * the timer slack of PRoot was raised.  For the next second or two, it
+ * gives up after 30 attempts then: a tracee may remove many names in
+ * this directory, but another PRoot may also hold the lock by now, it
+ * only does for a moment.
+ *
+ * This function returns a descriptor for unlock_chains(), or -1 if the
+ * lock couldn't be taken.
+ */
+static int lock_chains(const char path[PATH_MAX])
+{
+	char directory[PATH_MAX];
+	struct timespec now = { 0 };
+	struct stat statl;
+	const char *name;
+	const char *slash;
+	bool is_held;
+	int dir_fd;
+	int fd;
+	int i;
+
+	if (l2s_entry(path, &dir_fd, &name) < 0)
+		return -1;
+
+	if (dir_fd < 0) {
+		slash = strrchr(path, '/');
+		if (slash == NULL)
+			return -1;
+		snprintf(directory, PATH_MAX, "%.*s/", (int) (slash - path), path);
+	}
+	else
+		strcpy(directory, ".");
+
+	fd = openat(dir_fd < 0 ? AT_FDCWD : dir_fd, directory, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+	if (fd < 0)
+		return -1;
+
+	is_held = (   held_directory.end != 0
+		   && clock_gettime(CLOCK_MONOTONIC, &now) == 0
+		   && now.tv_sec < held_directory.end
+		   && fstat(fd, &statl) == 0
+		   && statl.st_dev == held_directory.device
+		   && statl.st_ino == held_directory.inode);
+
+	for (i = 0; i < (is_held ? 30 : 1000); i++) {
+		if (flock(fd, LOCK_EX | LOCK_NB) == 0) {
+			if (is_held)
+				held_directory.end = 0;
+			return fd;
+		}
+		if (errno != EWOULDBLOCK && errno != EINTR)
+			break;
+		usleep(100);
+	}
+
+	if (   i == 1000
+	    && clock_gettime(CLOCK_MONOTONIC, &now) == 0
+	    && fstat(fd, &statl) == 0) {
+		held_directory.device = statl.st_dev;
+		held_directory.inode = statl.st_ino;
+		held_directory.end = now.tv_sec + 2;
+	}
+
+	close(fd);
+	return -1;
+}
+
+static void unlock_chains(int fd)
+{
+	if (fd >= 0)
+		close(fd);
 }
 
 /**
@@ -1321,12 +1414,9 @@ static int link_symbolic_link(Tracee *tracee, const char target[PATH_MAX], Reg l
 }
 
 /**
- * Move the path pointed to by @tracee's @sysarg to a new location,
- * symlink the original path to this new one, make @tracee's @sysarg
- * point to the new location.  This function returns -errno if an
- * error occured, otherwise 0.
+ * Same as move_and_symlink_path(), once the chains are locked.
  */
-static int move_and_symlink_path(Tracee *tracee, Reg sysarg, Reg link_target_sysarg)
+static int move_and_symlink_locked_path(Tracee *tracee, Reg sysarg, Reg link_target_sysarg)
 {
 	char original[PATH_MAX];
 	char link[PATH_MAX];
@@ -1354,8 +1444,22 @@ static int move_and_symlink_path(Tracee *tracee, Reg sysarg, Reg link_target_sys
 	if (status < 0)
 		return status;
 
-	/* Sanity check: directories can't be linked.  */
 	status = lstat(original, &statl);
+
+	/* linkat(AT_SYMLINK_FOLLOW) is handed the file itself, c.f. below.
+	 * It may have got another name since, because another PRoot has
+	 * changed its link count.  */
+	if (status < 0 && errno == ENOENT && is_l2s_file(original)) {
+		size = strrchr(original, '.') - original;
+		memcpy(intermediate, original, size);
+		intermediate[size] = '\0';
+
+		if (read_intermediate(tracee, intermediate, original) < 0)
+			return -ENOENT;
+		status = lstat(original, &statl);
+	}
+
+	/* Sanity check: directories can't be linked.  */
 	if (status < 0)
 		return errno > 0 ? -errno : -ENOENT;
 	if (S_ISDIR(statl.st_mode))
@@ -1565,6 +1669,55 @@ static int move_and_symlink_path(Tracee *tracee, Reg sysarg, Reg link_target_sys
 	return 0;
 }
 
+/**
+ * Move the path pointed to by @tracee's @sysarg to a new location,
+ * symlink the original path to this new one, make @tracee's @sysarg
+ * point to the new location.  This function returns -errno if an
+ * error occured, otherwise 0.
+ */
+static int move_and_symlink_path(Tracee *tracee, Reg sysarg, Reg link_target_sysarg)
+{
+	char original[PATH_MAX];
+	char intermediate[PATH_MAX];
+	const char *chain;
+	const char *name;
+	int status;
+	int lock;
+
+	/* Note: this path was already canonicalized.  */
+	status = read_path(tracee, original, peek_reg(tracee, CURRENT, sysarg));
+	if (status < 0)
+		return status;
+
+	/* The chain of a file lies next to the first name it had, or in
+	 * the l2s directory.  Another PRoot can create it until the lock
+	 * is taken, but there too.  Its file may be named directly, c.f.
+	 * move_and_symlink_locked_path(), and so may its intermediate, if
+	 * it was missing when this path was canonicalized, because another
+	 * PRoot was making it again.  */
+	name = strrchr(original, '/');
+	status = read_faked_hard_link(tracee, original, intermediate);
+	if (status == 0)
+		chain = intermediate;
+	else if (   is_l2s_file(original)
+		 || (   status == -ENOENT && name != NULL
+		     && strncmp(name + 1, PREFIX, strlen(PREFIX)) == 0))
+		chain = original;
+	else if (get_l2s_directory()) {
+		status = snprintf(intermediate, PATH_MAX, "%s/" PREFIX, l2s_directory);
+		if (status < 0 || status >= PATH_MAX)
+			return -ENAMETOOLONG;
+		chain = intermediate;
+	}
+	else
+		chain = original;
+
+	lock = lock_chains(chain);
+	status = move_and_symlink_locked_path(tracee, sysarg, link_target_sysarg);
+	unlock_chains(lock);
+
+	return status;
+}
 
 /**
  * Decrement the count of the file the @intermediate of the faked hard
@@ -1869,6 +2022,7 @@ static void forget_removed_link(Extension *extension)
 	Link2SymlinkConfig *config;
 	char value[PATH_MAX];
 	int status;
+	int lock;
 
 	config = get_config(extension, false);
 	if (config == NULL || config->removed_link[0] == '\0')
@@ -1883,8 +2037,10 @@ static void forget_removed_link(Extension *extension)
 	if ((int) peek_reg(tracee, CURRENT, SYSARG_RESULT) == 0
 	    && (my_readlink(config->removed_link, value) < 0
 		|| strcmp(value, config->removed_intermediate) != 0)) {
+		lock = lock_chains(config->removed_intermediate);
 		status = decrement_removed_link_count(tracee, config->removed_link,
 						      config->removed_intermediate);
+		unlock_chains(lock);
 		if (status < 0)
 			VERBOSE(tracee, 1, "link2symlink: can't decrement the link count of \"%s\", status=%d",
 				config->removed_link, status);
