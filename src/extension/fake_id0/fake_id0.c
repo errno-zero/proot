@@ -313,7 +313,7 @@ static bool is_16bit_id_syscall(const Tracee *tracee, Sysnum sysnum)
 } while (0)
 
 typedef struct {
-	char *path;
+	int fd;
 	mode_t mode;
 } ModifiedNode;
 
@@ -412,13 +412,20 @@ static FilteredSysnum filtered_sysnums[] = {
 };
 
 /**
- * Restore the @node->mode for the given @node->path.
+ * Restore the @node->mode of the file @node->fd refers to.  The path it
+ * was found at can't be used: once the syscall is done, it may lead
+ * nowhere, or to another file, rename(2) does both.
  *
  * Note: this is a Talloc destructor.
  */
 static int restore_mode(ModifiedNode *node)
 {
-	(void) chmod(node->path, node->mode);
+	char path[64];
+
+	/* fchmod(2) refuses the descriptors opened with O_PATH.  */
+	snprintf(path, sizeof(path), "/proc/self/fd/%d", node->fd);
+	(void) chmod(path, node->mode);
+	(void) close(node->fd);
 	return 0;
 }
 
@@ -518,8 +525,8 @@ static void override_permissions(const Tracee *tracee, const char *path,
 		}
 	}
 
-	node->path = talloc_strdup(node, path);
-	if (node->path == NULL) {
+	node->fd = open(path, O_PATH | O_CLOEXEC);
+	if (node->fd < 0) {
 		/* Keep only consistent nodes.  */
 		TALLOC_FREE(node);
 		return;
