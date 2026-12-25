@@ -25,6 +25,7 @@
 #include "syscall/syscall.h"
 #include "syscall/sysnum.h"
 #include "syscall/chain.h"
+#include "path/binding.h"
 #include "path/path.h"
 #include "path/f2fs-bug.h"
 #include "arch.h"
@@ -769,11 +770,40 @@ static int read_chain_link(const char path[PATH_MAX], char target[PATH_MAX])
 }
 
 /**
+ * Tell whether the host path @path -- what a faked hard link or an
+ * intermediate points to -- belongs to the guest of @tracee, that is,
+ * whether it lies in its rootfs, in a binding or in the l2s directory.
+ * These links record absolute host paths, so the ones in a copy of a
+ * rootfs still point to the chains of the original.  Those paths are
+ * canonicalized, except the l2s directory, which is spelled the way it
+ * was given: any other one with ".." was not made by this extension.
+ */
+static bool belongs_to_guest(const Tracee *tracee, const char path[PATH_MAX])
+{
+	if (path[0] != '/')
+		return false;
+
+	if (   get_l2s_directory()
+	    && strncmp(path, l2s_directory, l2s_directory_length) == 0
+	    && path[l2s_directory_length] == '/')
+		return strstr(path + l2s_directory_length, "/../") == NULL;
+
+	if (strstr(path, "/../") != NULL)
+		return false;
+
+	return belongs_to_guestfs(tracee, path) || get_path_binding(tracee, HOST, path) != NULL;
+}
+
+/**
  * Copy in @intermediate the path of the intermediate the faked hard
  * link @link -- a host path -- points to.  This function returns
- * -errno if @link is not a faked hard link, otherwise 0.
+ * -errno if @link is not a faked hard link, or if it leads out of the
+ * guest of @tracee: it is an ordinary, dangling symbolic link then, and
+ * the count of this foreign chain must not change along with the names
+ * of this guest.  Otherwise it returns 0.
  */
-static int read_faked_hard_link(const char link[PATH_MAX], char intermediate[PATH_MAX])
+static int read_faked_hard_link(const Tracee *tracee, const char link[PATH_MAX],
+				char intermediate[PATH_MAX])
 {
 	const char *name;
 	int status;
@@ -790,6 +820,9 @@ static int read_faked_hard_link(const char link[PATH_MAX], char intermediate[PAT
 	if (strncmp(name, PREFIX, strlen(PREFIX)) != 0)
 		return -EINVAL;
 
+	if (!belongs_to_guest(tracee, intermediate))
+		return -EINVAL;
+
 	return 0;
 }
 
@@ -802,19 +835,23 @@ static int read_faked_hard_link(const char link[PATH_MAX], char intermediate[PAT
  * it is one more name of that file then, as it is to the stat(2)
  * family, c.f. handle_sysexit_end().  As the symbolic link it is,
  * tar(1) failed to open(2) it with O_NOFOLLOW.  This function returns
- * -errno if @link is neither a faked hard link nor an intermediate, or
- * if it is a broken one, otherwise 0.
+ * -errno if @link is neither a faked hard link nor an intermediate, if
+ * it is a broken one, or if it leads out of the guest of @tracee,
+ * otherwise 0.
  */
-static int resolve_faked_hard_link(const char link[PATH_MAX], char final[PATH_MAX])
+static int resolve_faked_hard_link(const Tracee *tracee, const char link[PATH_MAX],
+				char final[PATH_MAX])
 {
 	char intermediate[PATH_MAX];
 	int status;
 
-	status = read_faked_hard_link(link, intermediate);
+	status = read_faked_hard_link(tracee, link, intermediate);
 	if (status < 0)
 		return status;
 
 	status = read_chain_link(intermediate, final);
+	if (status == 0)
+		return belongs_to_guest(tracee, final) ? 0 : -EINVAL;
 	if (status != -EINVAL || !is_intermediate_of(link, intermediate))
 		return status;
 
@@ -826,9 +863,11 @@ static int resolve_faked_hard_link(const char link[PATH_MAX], char final[PATH_MA
  * Copy in @final the path of the file the @intermediate -- a host path
  * -- points to.  This function returns -errno if @intermediate can't be
  * read, -ENOENT if it doesn't point to a file named with a link count,
- * that is, if the chain is broken, otherwise 0.
+ * that is, if the chain is broken, or if this file doesn't belong to the
+ * guest of @tracee, otherwise 0.
  */
-static int read_intermediate(const char intermediate[PATH_MAX], char final[PATH_MAX])
+static int read_intermediate(const Tracee *tracee, const char intermediate[PATH_MAX],
+			char final[PATH_MAX])
 {
 	int status;
 
@@ -838,7 +877,7 @@ static int read_intermediate(const char intermediate[PATH_MAX], char final[PATH_
 
 	/* Not a chain this extension made: there is no count to read in
 	 * this name, and nothing to rename or to delete on its behalf.  */
-	if (!is_l2s_file(final))
+	if (!is_l2s_file(final) || !belongs_to_guest(tracee, final))
 		return -ENOENT;
 
 	return 0;
@@ -1005,7 +1044,8 @@ static bool is_name_of_chain(const char link[PATH_MAX], const char intermediate[
  * get_link_count().  This function returns -errno if there's none,
  * otherwise 0.
  */
-static int find_intermediate(const char final[PATH_MAX], char intermediate[PATH_MAX])
+static int find_intermediate(const Tracee *tracee, const char final[PATH_MAX],
+			char intermediate[PATH_MAX])
 {
 	char pointee[PATH_MAX];
 	struct stat statf;
@@ -1018,7 +1058,7 @@ static int find_intermediate(const char final[PATH_MAX], char intermediate[PATH_
 	memcpy(intermediate, final, length);
 	intermediate[length] = '\0';
 
-	status = read_intermediate(intermediate, pointee);
+	status = read_intermediate(tracee, intermediate, pointee);
 	if (status < 0)
 		return status;
 
@@ -1085,7 +1125,8 @@ static void remember_fd(pid_t pid, int fd, const char link[PATH_MAX])
  * that opened the file.  Whatever the entry, it is only returned when it
  * still resolves to @host_path, so a stale one is never reported.
  */
-static const char *recall_fd(pid_t pid, int fd, const char host_path[PATH_MAX])
+static const char *recall_fd(const Tracee *tracee, pid_t pid, int fd,
+			const char host_path[PATH_MAX])
 {
 	const char *best = NULL;
 	int best_rank = 3;
@@ -1106,7 +1147,7 @@ static const char *recall_fd(pid_t pid, int fd, const char host_path[PATH_MAX])
 		if (rank >= best_rank)
 			continue;
 
-		if (resolve_faked_hard_link(fd_cache[index].link, final) < 0)
+		if (resolve_faked_hard_link(tracee, fd_cache[index].link, final) < 0)
 			continue;
 		if (strcmp(final, host_path) != 0)
 			continue;
@@ -1125,7 +1166,7 @@ static const char *recall_fd(pid_t pid, int fd, const char host_path[PATH_MAX])
  * descriptor refers to, instead of the name this file was given in the
  * l2s directory.
  */
-static void readlink_proc_fd(struct readlink_proc_fd_state *state)
+static void readlink_proc_fd(const Tracee *tracee, struct readlink_proc_fd_state *state)
 {
 	const char *link;
 
@@ -1136,7 +1177,7 @@ static void readlink_proc_fd(struct readlink_proc_fd_state *state)
 
 	/* Descriptor numbers get reused and links get removed: the name
 	 * returned is ensured to lead to this very file.  */
-	link = recall_fd(state->pid, state->fd, state->host_path);
+	link = recall_fd(tracee, state->pid, state->fd, state->host_path);
 	if (link == NULL)
 		return;
 
@@ -1213,7 +1254,7 @@ static const char *l2s_link_to_host_path(Extension *extension, const char host_p
 
 	/* Ensure this link is indeed a faked hard link to this very file:
 	 * the tracee may have named the l2s file directly.  */
-	if (resolve_faked_hard_link(config->dereferenced_link, final) < 0)
+	if (resolve_faked_hard_link(TRACEE(extension), config->dereferenced_link, final) < 0)
 		return NULL;
 	if (strcmp(final, host_path) != 0)
 		return NULL;
@@ -1333,7 +1374,8 @@ static int move_and_symlink_path(Tracee *tracee, Reg sysarg, Reg link_target_sys
 		else
 			name++;
 
-		if (strncmp(name, PREFIX, strlen(PREFIX)) == 0) {
+		if (   strncmp(name, PREFIX, strlen(PREFIX)) == 0
+		    && belongs_to_guest(tracee, intermediate)) {
 			first_link = 0;
 
 			/* An intermediate named directly is one more name
@@ -1349,7 +1391,7 @@ static int move_and_symlink_path(Tracee *tracee, Reg sysarg, Reg link_target_sys
 			 * absolute one, out of the guest rootfs.  */
 			return link_symbolic_link(tracee, intermediate, link_target_sysarg);
 		}
-	} else if (is_l2s_file(original) && find_intermediate(original, intermediate) == 0) {
+	} else if (is_l2s_file(original) && find_intermediate(tracee, original, intermediate) == 0) {
 		/* linkat(AT_SYMLINK_FOLLOW) -- what ln(1) does on Termux
 		 * -- is handed the file a faked hard link stands for:
 		 * PRoot dereferenced that link like any symbolic link.
@@ -1477,7 +1519,7 @@ static int move_and_symlink_path(Tracee *tracee, Reg sysarg, Reg link_target_sys
 		}
 	} else {
 		/*Move the original content to new location, by incrementing count at end of path. */
-		status = read_intermediate(intermediate, final);
+		status = read_intermediate(tracee, intermediate, final);
 		if (status < 0)
 			return status;
 
@@ -1541,7 +1583,7 @@ static int decrement_intermediate_count(Tracee *tracee, const char original[PATH
 	/* Read intermediate link - if this fails then
 	 * this link2symlink is broken and we silently
 	 * skip as we were removing it anyway.  */
-	if (read_intermediate(intermediate, final) < 0) {
+	if (read_intermediate(tracee, intermediate, final) < 0) {
 		VERBOSE(tracee, 1, "Skiping deref of broken link2symlink \"%s\" -> \"%s\"", original, intermediate);
 		return 0;
 	}
@@ -1620,7 +1662,7 @@ static int remember_removed_link(Extension *extension, Reg sysarg)
 	if (size >= PATH_MAX)
 		return -ENAMETOOLONG;
 
-	if (read_faked_hard_link(link, intermediate) < 0)
+	if (read_faked_hard_link(tracee, link, intermediate) < 0)
 		return 0;
 
 	config = get_config(extension, true);
@@ -1641,11 +1683,12 @@ static int remember_removed_link(Extension *extension, Reg sysarg)
  * is no symbolic link to a name of this extension.  This function
  * returns -errno if @path belongs to no chain, otherwise 0.
  */
-static int get_chain(const char path[PATH_MAX], char chain[PATH_MAX], bool symlink_checked)
+static int get_chain(const Tracee *tracee, const char path[PATH_MAX], char chain[PATH_MAX],
+		bool symlink_checked)
 {
 	size_t length;
 
-	if (!symlink_checked && read_faked_hard_link(path, chain) == 0) {
+	if (!symlink_checked && read_faked_hard_link(tracee, path, chain) == 0) {
 		if (is_intermediate_of(path, chain))
 			strcpy(chain, path);
 		return 0;
@@ -1716,10 +1759,10 @@ static int prepare_rename(Extension *extension, Reg old_sysarg, Reg new_sysarg, 
 		else
 			strcpy(new_chain, config->removed_intermediate);
 	}
-	else if (get_chain(new_path, new_chain, true) < 0)
+	else if (get_chain(tracee, new_path, new_chain, true) < 0)
 		return old_internal ? -EBUSY : 0;
 
-	if (get_chain(old_path, old_chain, false) < 0 || !is_same_entry(old_chain, new_chain)) {
+	if (get_chain(tracee, old_path, old_chain, false) < 0 || !is_same_entry(old_chain, new_chain)) {
 		if (!old_internal && !new_internal)
 			return 0;
 
@@ -1856,13 +1899,13 @@ static void forget_removed_link(Extension *extension)
  * file, c.f. translated_path().  This function returns -errno if @path
  * is not a faked hard link, or if its file can't be reached.
  */
-static int get_faked_hard_link_type(const char path[PATH_MAX])
+static int get_faked_hard_link_type(const Tracee *tracee, const char path[PATH_MAX])
 {
 	char final[PATH_MAX];
 	struct stat statl;
 	int status;
 
-	status = resolve_faked_hard_link(path, final);
+	status = resolve_faked_hard_link(tracee, path, final);
 	if (status < 0)
 		return status;
 
@@ -2003,7 +2046,7 @@ static int handle_getdents_exit(Tracee *tracee)
 				if (is_internal_file(path, type))
 					left_out = true;
 				else if (type == DT_LNK) {
-					status = get_faked_hard_link_type(path);
+					status = get_faked_hard_link_type(tracee, path);
 					if (status >= 0 && status != DT_LNK)
 						new_type = status;
 				}
@@ -2468,11 +2511,11 @@ static int handle_sysexit_end(Extension *extension)
 		else
 			name++;
 
-		if (strncmp(name, PREFIX, strlen(PREFIX)) != 0)
+		if (strncmp(name, PREFIX, strlen(PREFIX)) != 0 || !belongs_to_guest(tracee, intermediate))
 			return 0;
 
 		intermediate_proc:
-		if (read_intermediate(intermediate, final) < 0)
+		if (read_intermediate(tracee, intermediate, final) < 0)
 			return 0;
 
 		if (lstat(final, &finalStat) < 0)
@@ -2697,7 +2740,7 @@ static void translated_path(Extension *extension, char translated_path[PATH_MAX]
 	 * not to -- lstat(2), open(O_NOFOLLOW), ... -- in which case
 	 * that is done here.  The name of that link is remembered the
 	 * same way, a faked hard link is a regular file to the tracee.  */
-	if (may_be_symlink && resolve_faked_hard_link(translated_path, final) == 0) {
+	if (may_be_symlink && resolve_faked_hard_link(tracee, translated_path, final) == 0) {
 		config = get_config(extension, true);
 		if (config != NULL)
 			strcpy(config->dereferenced_link, translated_path);
@@ -3056,7 +3099,7 @@ int link2symlink_callback(Extension *extension, ExtensionEvent event,
 		return 0;
 
 	case READLINK_PROC_FD:
-		readlink_proc_fd((struct readlink_proc_fd_state *) data1);
+		readlink_proc_fd(TRACEE(extension), (struct readlink_proc_fd_state *) data1);
 		return 0;
 
 	case EXECVE_PROC_EXE:
