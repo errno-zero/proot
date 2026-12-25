@@ -25,6 +25,8 @@
 #include <sys/ptrace.h> /* ptrace(1), PTRACE_*, */
 #include <sys/types.h>  /* waitpid(2), */
 #include <sys/wait.h>   /* waitpid(2), */
+#include <sys/time.h>   /* setitimer(2), */
+#include <sys/syscall.h> /* SYS_tgkill, */
 #include <sys/utsname.h> /* uname(2), */
 #include <signal.h>     /* signal(2), SIG_DFL, */
 #include <unistd.h>     /* fork(2), chdir(2), getpid(2), */
@@ -35,6 +37,7 @@
 #include <stdlib.h>     /* atexit(3), getenv(3), */
 #include <talloc.h>     /* talloc_*, */
 #include <inttypes.h>   /* PRI*, */
+#include <time.h>       /* clock_gettime(2), */
 
 #include "tracee/event.h"
 #include "tracee/seccomp.h"
@@ -291,6 +294,162 @@ static void kill_all_tracees2(int signum, siginfo_t *siginfo UNUSED, void *ucont
 	 * the event loop.  */
 	if (signum != SIGQUIT)
 		_exit(EXIT_FAILURE);
+}
+
+/* How long PRoot waits before it passes SIGTERM on, to see whether the
+ * program it was asked to run gets it on its own.  It takes longer as long
+ * as there are tracees getting it, PRoot may be slow to see them all, or as
+ * long as the program blocks it, this may only be for a moment.  */
+#define SIGTERM_DELAY_MS 50
+#define SIGTERM_MAX_DELAY_MS 500
+
+/* Whether PRoot got SIGTERM and has not passed it on yet.  */
+static volatile sig_atomic_t got_sigterm;
+
+/* When a tracee got SIGTERM last, and when this program did, or any tracee
+ * once it is gone.  */
+static int64_t last_sigterm_ms;
+static int64_t program_sigterm_ms;
+
+/* Return the current time in ms, only good for computing differences.  */
+static int64_t now_ms(void)
+{
+	struct timespec now;
+
+	(void) clock_gettime(CLOCK_MONOTONIC, &now);
+	return now.tv_sec * INT64_C(1000) + now.tv_nsec / 1000000;
+}
+
+/* Have SIGALRM interrupt waitpid(2) soon, and then again and again: the
+ * first one may come right before waitpid(2) is called.  This is the timer
+ * of shadow_pipes_start_timer().  */
+static void start_sigterm_timer(void)
+{
+	struct itimerval timer = { .it_value.tv_usec = SIGTERM_DELAY_MS * 1000 };
+
+	timer.it_interval = timer.it_value;
+	(void) setitimer(ITIMER_REAL, &timer, NULL);
+}
+
+/* Have the event loop pass SIGTERM on, unless a tracee has sent it: the
+ * tracees aren't aware of PRoot, which is the parent of the first one and a
+ * member of its process group, "kill 0" is not meant for it.
+ *
+ * The event loop may be adding a tracee to the list or removing one right
+ * now.  This doesn't matter, going through the list works all the time: a
+ * tracee is linked once it is complete, and unlinked before it is freed.  */
+static void request_sigterm(int signum UNUSED, siginfo_t *siginfo, void *ucontext UNUSED)
+{
+	Tracee *tracee;
+
+	for (tracee = get_first_tracee(); tracee != NULL; tracee = LIST_NEXT(tracee, link)) {
+		if (tracee->pid == siginfo->si_pid)
+			return;
+	}
+
+	got_sigterm = 1;
+
+	/* This signal interrupts waitpid(2), unless the event loop is just
+	 * about to call it.  */
+	start_sigterm_timer();
+}
+
+/**
+ * Return the program PRoot was asked to run, NULL if it is gone.
+ */
+static Tracee *get_program(void)
+{
+	Tracee *tracee;
+
+	for (tracee = get_first_tracee(); tracee != NULL; tracee = LIST_NEXT(tracee, link)) {
+		if (tracee->vpid == 1)
+			break;
+	}
+	return tracee;
+}
+
+/**
+ * Take note that @tracee got SIGTERM, for pass_sigterm_on().
+ */
+static void note_sigterm(const Tracee *tracee)
+{
+	const Tracee *program = get_program();
+
+	last_sigterm_ms = now_ms();
+
+	/* Any thread of the program can get it.  */
+	if (program == NULL || syscall(SYS_tgkill, program->pid, tracee->pid, 0) == 0)
+		program_sigterm_ms = last_sigterm_ms;
+}
+
+/**
+ * Tell whether SIGTERM is in a set of signals of @tracee, according to the
+ * given @format, see read_proc_status_field().  @tracee may be NULL.
+ */
+static bool has_sigterm(const Tracee *tracee, const char *format)
+{
+	unsigned long long signals;
+
+	return tracee != NULL
+	    && read_proc_status_field(tracee->pid, format, &signals)
+	    && (signals & (1ULL << (SIGTERM - 1))) != 0;
+}
+
+/**
+ * Pass the SIGTERM that PRoot got on to the program it was asked to run, so
+ * this one can clean up and end, then to the tracees it leaves behind: PRoot
+ * exits once they are all gone.  This function has to be called each time
+ * before waitpid(2).  It returns whether this needs the timer.
+ */
+static bool pass_sigterm_on(void)
+{
+	const bool needs_timer = got_sigterm;
+	static bool is_ending = false;
+	static int64_t start_ms = 0;
+	Tracee *tracee;
+
+	if (got_sigterm) {
+		const int64_t now = now_ms();
+		bool is_blocked;
+
+		tracee = get_program();
+		is_blocked = has_sigterm(tracee, "SigBlk: %llx");
+
+		if (start_ms == 0)
+			start_ms = now;
+		if (now - start_ms < (is_blocked || now - last_sigterm_ms < SIGTERM_DELAY_MS
+				? SIGTERM_MAX_DELAY_MS : SIGTERM_DELAY_MS))
+			return needs_timer;
+
+		/* If the whole process group was signaled, as timeout(1)
+		 * does, the program knows already, and so do the others.
+		 * It may give up its clean-up when it gets SIGTERM twice.
+		 * PRoot can't see whether it got SIGTERM while it blocks
+		 * this signal, it may have taken it with signalfd(2) for
+		 * instance, so it is left alone then.  */
+		if (   !is_blocked
+		    && program_sigterm_ms < start_ms - SIGTERM_DELAY_MS
+		    && !has_sigterm(tracee, "ShdPnd: %llx")
+		    && !has_sigterm(tracee, "SigIgn: %llx")) {
+			is_ending = true;
+			if (tracee != NULL)
+				(void) kill(tracee->pid, SIGTERM);
+		}
+		got_sigterm = 0;
+		start_ms = 0;
+	}
+
+	/* Not before, the program may need the other ones to clean up.  */
+	if (!is_ending || get_program() != NULL)
+		return needs_timer;
+	is_ending = false;
+
+	for (tracee = get_first_tracee(); tracee != NULL; tracee = LIST_NEXT(tracee, link)) {
+		/* Once for each process, not for each of its threads.  */
+		if (syscall(SYS_tgkill, tracee->pid, tracee->pid, 0) == 0)
+			(void) kill(tracee->pid, SIGTERM);
+	}
+	return needs_timer;
 }
 
 /* Interrupt waitpid(2) so the event loop gets a chance to run its
@@ -551,6 +710,10 @@ int event_loop()
 			signal_action.sa_sigaction = print_talloc_hierarchy;
 			break;
 
+		case SIGTERM:
+			/* See below.  */
+			continue;
+
 		case SIGCHLD:
 		case SIGCONT:
 		case SIGSTOP:
@@ -562,8 +725,8 @@ int event_loop()
 			continue;
 
 		default:
-			/* Ignore all other signals, including
-			 * terminating ones (^C for instance). */
+			/* Ignore all other signals, including the
+			 * ones the terminal sends (^C for instance). */
 			signal_action.sa_sigaction = (void *)SIG_IGN;
 			break;
 		}
@@ -592,6 +755,13 @@ int event_loop()
 	if (status < 0)
 		note(NULL, WARNING, SYSTEM, "sigaction(SIGALRM)");
 	sigaddset(&handled_signals, SIGALRM);
+
+	/* This one has to interrupt waitpid(2) too.  */
+	signal_action.sa_sigaction = request_sigterm;
+	status = sigaction(SIGTERM, &signal_action, NULL);
+	if (status < 0)
+		note(NULL, WARNING, SYSTEM, "sigaction(SIGTERM)");
+	sigaddset(&handled_signals, SIGTERM);
 
 	/* The signal mask survives execve(2), and the one PRoot was
 	 * started with may block some of the signals handled above.
@@ -638,6 +808,14 @@ int event_loop()
 		 * children and their creators get checked again.  */
 		shadow_pipes_start_timer(has_to_check_again);
 
+		/* Not before, the call above may stop the timer that
+		 * request_sigterm() has started.  The next one stops
+		 * the timer that is started here.  */
+		if (pass_sigterm_on()) {
+			shadow_pipes_start_timer(true);
+			start_sigterm_timer();
+		}
+
 		/* Wait for the next tracee's stop. */
 		pid = wait_for_event(&tracee_status);
 		saved_errno = errno;
@@ -668,6 +846,9 @@ int event_loop()
 		if (WIFSTOPPED(tracee_status)
 		    && (tracee_status & 0xffff00) >> 8 == (SIGTRAP | PTRACE_EVENT_EXEC << 8))
 			tracee = get_execve_tracee(tracee);
+
+		if (WIFSTOPPED(tracee_status) && tracee_status >> 8 == SIGTERM)
+			note_sigterm(tracee);
 
 		tracee->running = false;
 
