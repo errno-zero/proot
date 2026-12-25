@@ -67,9 +67,14 @@ typedef struct {
 	char dereferenced_link[PATH_MAX];
 
 	/* Host path of the faked hard link the syscall being processed
-	 * was redirected away from, when this syscall is about to return
-	 * a descriptor on it.  Empty otherwise.  */
+	 * was redirected away from.  Empty otherwise.  */
 	char pending_link[PATH_MAX];
+
+	/* Whether this syscall is about to be made again because its file
+	 * was moved, c.f. repeat_missed_syscall(), and how many times it
+	 * already was.  */
+	bool is_repeated;
+	int nb_repetitions;
 
 	/* Host path of the faked hard link the syscall being processed
 	 * is about to remove -- unlink(2), or rename(2) onto it -- and
@@ -437,6 +442,26 @@ static bool is_open_syscall(Sysnum sysnum)
 	case PR_open:
 	case PR_openat:
 	case PR_openat2:
+		return true;
+
+	default:
+		return false;
+	}
+}
+
+/**
+ * Tell whether @sysnum belongs to the stat(2) family.
+ */
+static bool is_stat_syscall(Sysnum sysnum)
+{
+	switch (sysnum) {
+	case PR_fstatat64:
+	case PR_lstat:
+	case PR_lstat64:
+	case PR_newfstatat:
+	case PR_stat:
+	case PR_stat64:
+	case PR_statx:
 		return true;
 
 	default:
@@ -1430,6 +1455,11 @@ static void remember_dereferenced_link(Extension *extension, const char *link, c
 		if (name[i] == '\0')
 			return;
 	}
+
+	/* Nor is an ordinary symbolic link to such a name one, c.f.
+	 * read_faked_hard_link().  */
+	if (!belongs_to_guest(TRACEE(extension), referee))
+		return;
 
 	config = get_config(extension, true);
 	if (config == NULL)
@@ -2846,29 +2876,146 @@ static void link2symlink_handle_statx(struct statx_syscall_state *state)
 }
 
 /**
- * Remember the name the tracee of @extension used for the file it is
- * about to open, when @host_path -- the path this open was redirected
- * to -- is a file of the l2s directory.
- * The kernel knows nothing about faked hard links, so it would report
- * @host_path in "/proc/<PID>/fd/<FD>", c.f. readlink_proc_fd().
+ * Tell whether @link -- a host path -- is a faked hard link that leads to
+ * no file, not even to one another PRoot is moving right now.  If it was
+ * removed or replaced in the meantime, it isn't one anymore.
  */
-static void remember_opened_link(Extension *extension, const char host_path[PATH_MAX])
+static bool is_broken_link(const Tracee *tracee, const char link[PATH_MAX])
+{
+	char intermediate[PATH_MAX];
+	char final[PATH_MAX];
+	struct stat statl;
+	bool found;
+	int lock;
+
+	if (read_faked_hard_link(tracee, link, intermediate) < 0)
+		return false;
+
+	lock = lock_chains(intermediate);
+	found = (   resolve_faked_hard_link(tracee, link, final) == 0
+		 && l2s_lstat(final, &statl) == 0);
+	unlock_chains(lock);
+
+	return !found && read_faked_hard_link(tracee, link, intermediate) == 0;
+}
+
+/**
+ * Don't let the open(2)-like syscall @tracee is entering create a file
+ * at @host_path, the path it was redirected to from @link: there is one
+ * already, and if it gets another name in the meantime, the new one
+ * would swallow what @tracee writes.
+ */
+static void open_existing_file(Tracee *tracee, const char host_path[PATH_MAX],
+			const char link[PATH_MAX])
+{
+	struct stat statl;
+	Reg flags_sysarg;
+	word_t flags;
+
+	/* When the chain is broken, this makes a new file for all of its
+	 * names.  */
+	if (l2s_lstat(host_path, &statl) < 0 && is_broken_link(tracee, link))
+		return;
+
+	/* The exit stage restores the registers.  */
+	switch (get_sysnum(tracee, CURRENT)) {
+	case PR_creat:
+		set_sysnum(tracee, PR_open);
+		poke_reg(tracee, SYSARG_2, O_WRONLY | O_TRUNC);
+		return;
+
+	case PR_open:
+		flags_sysarg = SYSARG_2;
+		break;
+
+	case PR_openat:                    /* This is openat2(2) too.  */
+		flags_sysarg = SYSARG_3;
+		break;
+
+	default:
+		return;
+	}
+
+	/* With O_EXCL, the kernel reports that this file exists.  */
+	flags = peek_reg(tracee, CURRENT, flags_sysarg);
+	if ((flags & O_CREAT) != 0 && (flags & O_EXCL) == 0)
+		poke_reg(tracee, flags_sysarg, flags & ~(word_t) O_CREAT);
+}
+
+/**
+ * Remember the name the tracee of @extension used for the file its
+ * syscall is about, when @host_path -- the path this syscall was
+ * redirected to -- is a file of the l2s directory.  It is needed at the
+ * exit stage:
+ *
+ * - The kernel knows nothing about faked hard links, so it would report
+ *   @host_path in "/proc/<PID>/fd/<FD>" once this file is opened, c.f.
+ *   readlink_proc_fd().
+ *
+ * - This file gets another name when its link count changes, which may
+ *   happen before the kernel looks for it, c.f. repeat_missed_syscall().
+ */
+static void remember_redirected_link(Extension *extension, const char host_path[PATH_MAX])
+{
+	Tracee *tracee = TRACEE(extension);
+	Sysnum sysnum = get_sysnum(tracee, ORIGINAL);
+	Link2SymlinkConfig *config;
+
+	/* PRoot translates paths for itself at the exit stage.  */
+	if (!IS_IN_SYSENTER(tracee) || !is_l2s_file(host_path))
+		return;
+
+	/* The tracee may have named the l2s file directly.  Otherwise,
+	 * don't check that the link still leads there: another process can
+	 * remove it at any time.  */
+	config = get_config(extension, false);
+	if (config == NULL || config->dereferenced_link[0] == '\0')
+		return;
+
+	strcpy(config->pending_link, config->dereferenced_link);
+
+	if (is_open_syscall(sysnum))
+		open_existing_file(tracee, host_path, config->pending_link);
+
+	/* Seccomp lets PRoot skip the exit stage by default, but not the
+	 * one of these syscalls.  Don't ask for it, PRoot can often handle
+	 * it right away then, c.f. finish_syscall_at_enter().  */
+	if (is_stat_syscall(sysnum))
+		return;
+
+	tracee->sysexit_pending = true;
+	tracee->restart_how = PTRACE_SYSCALL;
+}
+
+/**
+ * Have the tracee of @extension make its syscall again if the kernel
+ * didn't find the file this syscall was redirected to although it
+ * exists: it got another name in the meantime, because its link count
+ * has changed.  Do the same if the tracee named a faked hard link that
+ * was removed or replaced with another file: the latter is the one to
+ * use then, or a new one has to be created, c.f. open_existing_file().
+ */
+static void repeat_missed_syscall(Extension *extension)
 {
 	Tracee *tracee = TRACEE(extension);
 	Link2SymlinkConfig *config;
-	const char *link;
-
-	link = l2s_link_to_host_path(extension, host_path);
-	if (link == NULL)
-		return;
 
 	config = get_config(extension, false);
-	strcpy(config->pending_link, link);
+	if (config == NULL || config->pending_link[0] == '\0')
+		return;
 
-	/* The descriptor number is only known at the exit stage, which
-	 * seccomp lets PRoot skip by default.  */
-	tracee->sysexit_pending = true;
-	tracee->restart_how = PTRACE_SYSCALL;
+	if ((int) peek_reg(tracee, CURRENT, SYSARG_RESULT) != -ENOENT)
+		return;
+
+	/* This error may be about something else.  */
+	if (config->nb_repetitions >= 100)
+		return;
+
+	if (is_broken_link(tracee, config->pending_link))
+		return;
+
+	config->is_repeated = true;
+	tracee->repeat_syscall = true;
 }
 
 /**
@@ -2979,8 +3126,9 @@ static void translated_path(Extension *extension, char translated_path[PATH_MAX]
 		strcpy(translated_path, final);
 	}
 
-	if (is_open_syscall(sysnum))
-		remember_opened_link(extension, translated_path);
+	/* The program is opened by PRoot, then by its loader.  */
+	if (sysnum != PR_execve && sysnum != PR_execveat)
+		remember_redirected_link(extension, translated_path);
 }
 
 /**
@@ -3130,6 +3278,8 @@ int link2symlink_callback(Extension *extension, ExtensionEvent event,
 		if (config != NULL) {
 			config->pending_link[0] = '\0';
 			config->removed_link[0] = '\0';
+			config->nb_repetitions = config->is_repeated ? config->nb_repetitions + 1 : 0;
+			config->is_repeated = false;
 		}
 
 		return 0;
@@ -3277,6 +3427,7 @@ int link2symlink_callback(Extension *extension, ExtensionEvent event,
 	}
 
 	case SYSCALL_EXIT_END: {
+		repeat_missed_syscall(extension);
 		return handle_sysexit_end(extension);
 	}
 

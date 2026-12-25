@@ -36,6 +36,7 @@
 #include <talloc.h>           /* talloc_*, */
 
 #include "build.h"            /* HAVE_PROCESS_VM, */
+#include "syscall/chain.h"
 #include "syscall/early_exit.h"
 #include "syscall/syscall.h"
 #include "syscall/sysnum.h"
@@ -375,6 +376,7 @@ bool finish_syscall_at_enter(Tracee *tracee, int status)
 	tracee->status = (status < 0 ? status : 1);
 	translate_syscall_exit(tracee);
 	tracee->status = 0;
+	repeat_syscall(tracee);
 
 #ifdef HAS_POKEDATA_WORKAROUND
 	tracee->pokedata_workaround_cancelled_syscall = false;

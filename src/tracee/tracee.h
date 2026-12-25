@@ -446,6 +446,10 @@ typedef struct tracee {
 	/* Ensure the sysexit stage is always hit under seccomp.  */
 	bool sysexit_pending;
 
+	/* An extension asked at the sysexit stage for the tracee to make
+	 * the same syscall again, see repeat_syscall().  */
+	bool repeat_syscall;
+
 	/* True while the kernel may be creating a child for this tracee:
 	 * from the enter stage of a fork-like syscall until its event is
 	 * handled, or until its exit stage if there's no event.  If this

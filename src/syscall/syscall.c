@@ -303,6 +303,7 @@ static bool translate_syscall_stage(Tracee *tracee, bool may_finish_at_enter)
 		/* Insert the next chained syscall, if any.  */
 		if (tracee->chain.syscalls != NULL)
 			chain_next_syscall(tracee);
+		repeat_syscall(tracee);
 	}
 
 	bool override_sysnum = is_enter_stage && tracee->chain.syscalls == NULL;
