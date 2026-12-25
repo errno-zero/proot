@@ -504,10 +504,69 @@ static void restore_requested_mode(const Tracee *tracee, const Config *config)
 }
 
 /**
- * Force permissions of @path to "rwx" during the path translation of
- * current @tracee's syscall, in order to simulate CAP_DAC_OVERRIDE.
- * The original permissions are restored by restore_modes() once this
- * syscall is done.  See HostPathAccess for the meaning of @access.
+ * Tell whether the current syscall of @tracee needs no write permission
+ * on the files and directories it names.
+ */
+static bool is_reading(const Tracee *tracee)
+{
+	const word_t writing = O_ACCMODE | O_CREAT | O_TRUNC;
+
+	switch (get_sysnum(tracee, ORIGINAL)) {
+	case PR_open:
+		return (peek_reg(tracee, ORIGINAL, SYSARG_2) & writing) == O_RDONLY;
+
+	case PR_openat:
+		return (peek_reg(tracee, ORIGINAL, SYSARG_3) & writing) == O_RDONLY;
+
+	case PR_access:
+		return (peek_reg(tracee, ORIGINAL, SYSARG_2) & W_OK) == 0;
+
+	case PR_faccessat:
+	case PR_faccessat2:
+		return (peek_reg(tracee, ORIGINAL, SYSARG_3) & W_OK) == 0;
+
+	/* Being the owner is enough to change the mode.  */
+	case PR_chmod:
+	case PR_fchmodat:
+	case PR_fchmodat2:
+	case PR_chdir:
+	case PR_chroot:
+	case PR_execve:
+	case PR_execveat:
+	case PR_fchdir:
+	case PR_fstatat64:
+	case PR_getcwd:
+	case PR_getxattr:
+	case PR_inotify_add_watch:
+	case PR_lgetxattr:
+	case PR_listxattr:
+	case PR_llistxattr:
+	case PR_lstat:
+	case PR_lstat64:
+	case PR_name_to_handle_at:
+	case PR_newfstatat:
+	case PR_oldlstat:
+	case PR_oldstat:
+	case PR_open_tree:
+	case PR_readlink:
+	case PR_readlinkat:
+	case PR_stat:
+	case PR_stat64:
+	case PR_statfs:
+	case PR_statfs64:
+	case PR_statx:
+		return true;
+
+	default:
+		return false;
+	}
+}
+
+/**
+ * Grant @tracee the permissions its current syscall needs on @path, in
+ * order to simulate CAP_DAC_OVERRIDE.  The original permissions are
+ * restored by restore_modes() once this syscall is done.  See
+ * HostPathAccess for the meaning of @access.
  */
 static void override_permissions(Tracee *tracee, Config *config, const char *path,
 				const HostPathAccess *access)
@@ -535,8 +594,11 @@ static void override_permissions(Tracee *tracee, Config *config, const char *pat
 	/* Copy the current permissions */
 	new_mode = perms.st_mode & (S_IRWXU | S_IRWXG | S_IRWXO);
 
-	/* Add read and write permissions to everything.  */
-	new_mode |= (S_IRUSR | S_IWUSR);
+	/* Everything has to be readable, but writable only if the syscall
+	 * may need it: the other processes see each change.  */
+	new_mode |= S_IRUSR;
+	if (!is_reading(tracee))
+		new_mode |= S_IWUSR;
 
 	/* Always add 'x' bit to directories */
 	if (S_ISDIR(perms.st_mode))
@@ -566,6 +628,12 @@ static void override_permissions(Tracee *tracee, Config *config, const char *pat
 			break;
 		}
 	}
+
+	/* Once something has to be changed, grant the same permissions
+	 * whatever the syscall is.  Another PRoot may otherwise find only
+	 * a part of those it needs, and take this relaxed mode for the
+	 * original one, that is, the one to restore.  */
+	new_mode |= S_IWUSR;
 
 	/* Not in tracee->ctx, it doesn't always last until the syscall is
 	 * executed: some kernels report one more stop before, and so does
