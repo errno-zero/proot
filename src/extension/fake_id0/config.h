@@ -32,6 +32,10 @@ typedef struct {
 	 * across setresuid().  Cleared by execve, per Linux semantics. */
 	bool keep_caps;
 
+	/* The files whose permissions are relaxed for the current syscall,
+	 * the last one first, see override_permissions().  */
+	struct modified_node *modified_nodes;
+
 #ifdef USERLAND
 	/* Host path of the file whose meta file is to get pending_mode
 	 * once the current chmod(2) family syscall succeeds, or the

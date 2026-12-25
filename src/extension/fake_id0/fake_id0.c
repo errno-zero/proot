@@ -312,9 +312,10 @@ static bool is_16bit_id_syscall(const Tracee *tracee, Sysnum sysnum)
 	return 0;							\
 } while (0)
 
-typedef struct {
+typedef struct modified_node {
 	int fd;
 	mode_t mode;
+	struct modified_node *next;
 } ModifiedNode;
 
 /* List of syscalls handled by this extensions.  */
@@ -430,12 +431,25 @@ static int restore_mode(ModifiedNode *node)
 }
 
 /**
+ * Restore the permissions override_permissions() has relaxed.
+ */
+static void restore_modes(Config *config)
+{
+	while (config->modified_nodes != NULL) {
+		ModifiedNode *node = config->modified_nodes;
+
+		config->modified_nodes = node->next;
+		TALLOC_FREE(node);
+	}
+}
+
+/**
  * Force permissions of @path to "rwx" during the path translation of
  * current @tracee's syscall, in order to simulate CAP_DAC_OVERRIDE.
- * The original permissions are restored through talloc destructors.
- * See HostPathAccess for the meaning of @access.
+ * The original permissions are restored by restore_modes() once this
+ * syscall is done.  See HostPathAccess for the meaning of @access.
  */
-static void override_permissions(const Tracee *tracee, const char *path,
+static void override_permissions(Tracee *tracee, Config *config, const char *path,
 				const HostPathAccess *access)
 {
 	bool is_final = access->is_final;
@@ -472,7 +486,10 @@ static void override_permissions(const Tracee *tracee, const char *path,
 	if (new_mode == (perms.st_mode & (S_IRWXU | S_IRWXG | S_IRWXO)))
 		return;
 
-	node = talloc_zero(tracee->ctx, ModifiedNode);
+	/* Not in tracee->ctx, it doesn't always last until the syscall is
+	 * executed: some kernels report one more stop before, and so does
+	 * PRoot to the ptracer of @tracee.  */
+	node = talloc_zero(config, ModifiedNode);
 	if (node == NULL)
 		return;
 
@@ -532,13 +549,18 @@ static void override_permissions(const Tracee *tracee, const char *path,
 		return;
 	}
 
-	/* The mode restoration works because Talloc destructors are
-	 * called in reverse order.  */
 	talloc_set_destructor(node, restore_mode);
+	node->next = config->modified_nodes;
+	config->modified_nodes = node;
 
 	(void) chmod(path, new_mode);
 
-	return;
+	/* The next stop of @tracee may be far away, if the exit stage is
+	 * skipped.  */
+	if (IS_IN_SYSENTER(tracee)) {
+		tracee->sysexit_pending = true;
+		tracee->restart_how = PTRACE_SYSCALL;
+	}
 }
 
 /**
@@ -1436,6 +1458,7 @@ int fake_id0_callback(Extension *extension, ExtensionEvent event, intptr_t data1
 		config->fsgid = gid;
 		config->caps_active = (uid == 0);
 		config->keep_caps = false;
+		config->modified_nodes = NULL;
 			/* Set the umask to the typical linux value. */
 			config->umask = 022;
 #ifdef USERLAND
@@ -1468,6 +1491,9 @@ int fake_id0_callback(Extension *extension, ExtensionEvent event, intptr_t data1
 			return -1;
 
 		memcpy(extension->config, parent->config, sizeof(Config));
+
+		/* These belong to the parent's current syscall.  */
+		((Config *) extension->config)->modified_nodes = NULL;
 #ifdef USERLAND
 		/* This one belongs to the parent's current syscall.  */
 		((Config *) extension->config)->pending_path = NULL;
@@ -1482,7 +1508,7 @@ int fake_id0_callback(Extension *extension, ExtensionEvent event, intptr_t data1
 		/* Force permissions if the tracee was supposed to
 		 * have the capability.  */
 		if (config->euid == 0) /* TODO: || HAS_CAP(DAC_OVERRIDE) */
-			override_permissions(tracee, (char*) data1,
+			override_permissions(tracee, config, (char*) data1,
 					(const HostPathAccess *) data2);
 		return 0;
 	}
@@ -1537,6 +1563,12 @@ int fake_id0_callback(Extension *extension, ExtensionEvent event, intptr_t data1
 	}
 #endif
 
+	case SYSCALL_ENTER_START:
+		/* The syscalls that are blocked by an outer seccomp policy
+		 * have no exit stage.  */
+		restore_modes(talloc_get_type_abort(extension->config, Config));
+		return 0;
+
 	case SYSCALL_ENTER_END: {
 		Tracee *tracee = TRACEE(extension);
 		Config *config = talloc_get_type_abort(extension->config, Config);
@@ -1550,8 +1582,12 @@ int fake_id0_callback(Extension *extension, ExtensionEvent event, intptr_t data1
 	case SYSCALL_EXIT_END: {
 		Tracee *tracee = TRACEE(extension);
 		Config *config = talloc_get_type_abort(extension->config, Config);
+		int status = handle_sysexit_end(tracee, config);
 
-		return handle_sysexit_end(tracee, config);
+		/* Paths are translated at the exit stage too, by getcwd(2)
+		 * for instance.  */
+		restore_modes(config);
+		return status;
 	}
 
 	case SIGSYS_OCC: {
@@ -1592,6 +1628,7 @@ int fake_id0_callback(Extension *extension, ExtensionEvent event, intptr_t data1
 		Tracee *tracee = TRACEE(extension);
 		Config *config = talloc_get_type_abort(extension->config, Config);
 
+		restore_modes(config);
 		return handle_sysexit_start(tracee, config);
 	}
 
