@@ -25,6 +25,7 @@
 #include <sys/ptrace.h> /* ptrace(1), PTRACE_*, */
 #include <sys/types.h>  /* waitpid(2), */
 #include <sys/wait.h>   /* waitpid(2), */
+#include <sys/time.h>   /* setitimer(2), */
 #include <sys/utsname.h> /* uname(2), */
 #include <signal.h>     /* signal(2), SIG_DFL, */
 #include <unistd.h>     /* fork(2), chdir(2), getpid(2), */
@@ -35,6 +36,7 @@
 #include <stdlib.h>     /* atexit(3), getenv(3), */
 #include <talloc.h>     /* talloc_*, */
 #include <inttypes.h>   /* PRI*, */
+#include <time.h>       /* clock_gettime(2), */
 
 #include "tracee/event.h"
 #include "tracee/seccomp.h"
@@ -292,6 +294,121 @@ static void kill_all_tracees2(int signum, siginfo_t *siginfo UNUSED, void *ucont
 		_exit(EXIT_FAILURE);
 }
 
+/* Once PRoot got SIGTERM, how long it takes until it passes it on to its
+ * tracees, and until it kills the ones that are left.  PRoot has to end
+ * soon: what stops it, an Android app for instance, may wait for two
+ * seconds only.  */
+#define SIGTERM_DELAY_MS 50
+#define SIGTERM_GRACE_MS 1000
+
+/* Whether SIGTERM was received and not taken into account yet, and when
+ * the first one was received.  */
+static volatile sig_atomic_t sigterm_received;
+static int64_t sigterm_ms;
+
+/* What end_tracees() has done so far.  */
+static enum { NOT_ENDING = 0, SIGTERM_PASSED_ON, TRACEES_KILLED } ending;
+
+/* Return the current time in ms, only good for computing differences.  */
+static int64_t now_ms(void)
+{
+	struct timespec now;
+
+	(void) clock_gettime(CLOCK_MONOTONIC, &now);
+	return now.tv_sec * INT64_C(1000) + now.tv_nsec / 1000000;
+}
+
+/**
+ * Have waitpid(2) interrupted in SIGTERM_DELAY_MS milliseconds, and then
+ * again and again: PRoot may lose the CPU for longer than that right
+ * before it calls waitpid(2), a single SIGALRM would come too early then.
+ */
+static void start_ending_timer(void)
+{
+	const struct itimerval timer = {
+		.it_value.tv_usec = SIGTERM_DELAY_MS * 1000,
+		.it_interval.tv_usec = SIGTERM_DELAY_MS * 1000,
+	};
+
+	(void) setitimer(ITIMER_REAL, &timer, NULL);
+}
+
+/* PRoot was asked to end by SIGTERM: have the event loop call
+ * end_tracees().  Its tracees can't ask for it: they aren't aware of
+ * PRoot, which is the parent of the first one and a member of its process
+ * group, so "kill 0" and "kill $PPID" would end them all.
+ *
+ * The event loop may be adding a tracee to the list or removing one right
+ * now.  This doesn't matter, going through the list works all the time: a
+ * tracee is linked once it is complete, and unlinked before it is freed.  */
+static void terminate(int signum UNUSED, siginfo_t *siginfo, void *ucontext UNUSED)
+{
+	Tracee *tracee;
+
+	for (tracee = get_first_tracee(); tracee != NULL; tracee = LIST_NEXT(tracee, link)) {
+		if (tracee->pid == siginfo->si_pid)
+			return;
+	}
+
+	/* The timer is running already.  Starting it again each time would
+	 * put it off forever if SIGTERM is sent in a loop.  */
+	if (sigterm_received)
+		return;
+
+	if (ending == NOT_ENDING)
+		sigterm_ms = now_ms();
+	sigterm_received = 1;
+
+	/* This handler doesn't interrupt waitpid(2), and it can't tell if
+	 * the event loop is just about to call it.  SIGALRM interrupts it
+	 * in both cases.  */
+	start_ending_timer();
+}
+
+/**
+ * End the tracees, because PRoot got SIGTERM: pass it on to them for them
+ * to clean up, then kill the ones that are left after a while, or as soon
+ * as PRoot gets it again.  PRoot exits once they are all gone.  This
+ * function has to be called each time before waitpid(2) from then on.
+ */
+static void end_tracees(void)
+{
+	const int64_t elapsed = now_ms() - sigterm_ms;
+	Tracee *tracee;
+
+	if (ending == NOT_ENDING && elapsed >= SIGTERM_DELAY_MS) {
+		/* The ones received up to now count as one: timeout(1)
+		 * signals its child, then the whole process group.  */
+		ending = SIGTERM_PASSED_ON;
+		sigterm_received = 0;
+
+		/* If the whole process group was signaled, its members
+		 * know already, some even before PRoot does.  A program
+		 * may give up its clean-up when it gets SIGTERM twice, so
+		 * don't signal each of its threads either, kill(2) is
+		 * about the whole process.  As long as PRoot doesn't know
+		 * which process has created a tracee, it can't tell if it
+		 * is a thread, and it has no "exe" then.  The processes
+		 * that are created once their parent got SIGTERM don't
+		 * get it: they may do this clean-up.  */
+		for (tracee = get_first_tracee(); tracee != NULL; tracee = LIST_NEXT(tracee, link)) {
+			if (tracee->exe != NULL && !tracee->clone
+			    && tracee->sigterm_ms < sigterm_ms - SIGTERM_DELAY_MS)
+				(void) kill(tracee->pid, SIGTERM);
+		}
+	}
+	else if (ending == SIGTERM_PASSED_ON && get_first_tracee() != NULL
+		 && (sigterm_received || elapsed >= SIGTERM_GRACE_MS))
+		ending = TRACEES_KILLED;
+
+	/* Each time: some might have been created in the meantime.  */
+	if (ending == TRACEES_KILLED)
+		kill_all_tracees();
+
+	/* Check it again soon, even if no tracee has an event.  */
+	start_ending_timer();
+}
+
 /* Interrupt waitpid(2) so the event loop gets a chance to run its
  * periodic work.  Nothing else to do here.  */
 static void wakeup_event_loop(int signum UNUSED, siginfo_t *siginfo UNUSED, void *ucontext UNUSED)
@@ -379,7 +496,35 @@ static void print_talloc_hierarchy(int signum, siginfo_t *siginfo UNUSED, void *
 	}
 }
 
+/* The status of the last tracee that exited, and the one of the first
+ * tracee, -1 as long as there is none.  Only the first one also has a
+ * status when a signal ends it, c.f. handle_tracee_event().  */
 static int last_exit_status = -1;
+static int first_exit_status = -1;
+
+static void set_exit_status(const Tracee *tracee, int status)
+{
+	last_exit_status = status;
+	if (tracee->vpid == 1)
+		first_exit_status = status;
+}
+
+/**
+ * Return the status PRoot exits with: the last one that was remembered,
+ * unless PRoot got SIGTERM.  What counts then is how the program it was
+ * asked to run -- the first tracee -- ended, as if PRoot wasn't there: the
+ * last one may not have got SIGTERM, and have exited with 0.
+ */
+static int get_exit_status(void)
+{
+	if (ending == TRACEES_KILLED)
+		return 128 + SIGTERM;
+
+	if ((sigterm_received || ending != NOT_ENDING) && first_exit_status >= 0)
+		return first_exit_status;
+
+	return last_exit_status;
+}
 
 /**
  * Check if this instance of PRoot can *technically* handle @tracee.
@@ -440,7 +585,7 @@ static bool has_to_be_held(const Tracee *tracee, int tracee_status)
 
 /**
  * Wait then handle any event from any tracee.  This function returns
- * the exit status of the last terminated program.
+ * the exit status of PRoot, see get_exit_status().
  */
 int event_loop()
 {
@@ -482,6 +627,10 @@ int event_loop()
 			signal_action.sa_sigaction = kill_all_tracees2;
 			break;
 
+		case SIGTERM:
+			signal_action.sa_sigaction = terminate;
+			break;
+
 		case SIGUSR1:
 		case SIGUSR2:
 			/* Print on stderr the complete talloc
@@ -500,8 +649,8 @@ int event_loop()
 			continue;
 
 		default:
-			/* Ignore all other signals, including
-			 * terminating ones (^C for instance). */
+			/* Ignore all other signals, including the
+			 * ones the terminal sends (^C for instance). */
 			signal_action.sa_sigaction = (void *)SIG_IGN;
 			break;
 		}
@@ -576,7 +725,12 @@ int event_loop()
 		 * children and their creators get checked again.  */
 		shadow_pipes_start_timer(has_to_check_again);
 
-		/* Wait for the next tracee's stop. */
+		/* Not before, the call above may stop the timer that
+		 * terminate() has started, or replace it.  */
+		if (sigterm_received || ending != NOT_ENDING)
+			end_tracees();
+
+		/* Wait for the next tracee's stop.  */
 		pid = waitpid(-1, &tracee_status, __WALL);
 		saved_errno = errno;
 		shadow_pipes_defer_timer();
@@ -607,6 +761,10 @@ int event_loop()
 		    && (tracee_status & 0xffff00) >> 8 == (SIGTRAP | PTRACE_EVENT_EXEC << 8))
 			tracee = get_execve_tracee(tracee);
 
+		/* See end_tracees().  */
+		if (WIFSTOPPED(tracee_status) && tracee_status >> 8 == SIGTERM)
+			tracee->sigterm_ms = now_ms();
+
 		tracee->running = false;
 
 		/* Stop this tracee until PRoot has received the
@@ -626,7 +784,7 @@ int event_loop()
 		dispatch_event(tracee, tracee_status);
 	}
 
-	return last_exit_status;
+	return get_exit_status();
 }
 
 /**
@@ -701,10 +859,10 @@ int handle_tracee_event(Tracee *tracee, int tracee_status)
 	signal = 0;
 
 	if (WIFEXITED(tracee_status)) {
-		last_exit_status = WEXITSTATUS(tracee_status);
+		set_exit_status(tracee, WEXITSTATUS(tracee_status));
 		VERBOSE(tracee, 1,
 			"vpid %" PRIu64 ": exited with status %d",
-			tracee->vpid, last_exit_status);
+			tracee->vpid, WEXITSTATUS(tracee_status));
 		terminate_tracee(tracee);
 	}
 	else if (WIFSIGNALED(tracee_status)) {
@@ -724,7 +882,7 @@ int handle_tracee_event(Tracee *tracee, int tracee_status)
 		 * the other tracees are left out still: "kill $!" of a
 		 * job doesn't make a shell script fail.  */
 		if (tracee->vpid == 1 && !were_all_tracees_killed())
-			last_exit_status = 128 + WTERMSIG(tracee_status);
+			set_exit_status(tracee, 128 + WTERMSIG(tracee_status));
 
 		terminate_tracee(tracee);
 	}

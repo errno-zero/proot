@@ -12,6 +12,7 @@
 #include <sys/un.h>
 
 #include <unistd.h>
+#include <signal.h> /* signal */
 #include <assert.h> /* assert */
 #include <sys/errno.h> /* E* */
 #include <sys/stat.h> /* S_IR */
@@ -141,6 +142,12 @@ static void sysvipc_shm_send_helper_request(struct SysVIpcShmHelperRequest *requ
 		}
 		pid_t forked = fork();
 		if (forked == 0) {
+			/* The helper is a member of the process group of
+			 * PRoot, which the tracees may signal, and they
+			 * may still need it to clean up once PRoot got
+			 * SIGTERM.  It ends when PRoot does.  */
+			signal(SIGTERM, SIG_IGN);
+
 			close(pipe_proot2helper[1]);
 			close(pipe_helper2proot[0]);
 			dup2(pipe_proot2helper[0], 0);

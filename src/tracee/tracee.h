@@ -106,6 +106,10 @@ typedef struct tracee {
 	 * of all tracees. */
 	bool killall_on_exit;
 
+	/* When this process got SIGTERM last, or the one that created it
+	 * had got it by then, 0 if never: see end_tracees().  */
+	int64_t sigterm_ms;
+
 	/* Parent of this tracee, NULL if none.  */
 	struct tracee *parent;
 
