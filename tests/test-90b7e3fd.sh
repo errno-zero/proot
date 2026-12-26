@@ -12,7 +12,8 @@ fi
 # second, or when it gets SIGTERM again, and still ignores it when a
 # tracee sends it, to its parent or to its process group: PRoot is not
 # supposed to be visible there.  It exits with the status of the program it
-# was asked to run then, unless it had to kill something.
+# was asked to run then, unless it had to kill something.  Processes that
+# are stopped are resumed, they couldn't clean up otherwise.
 
 DIR=${TMPDIR:?}/$(mcookie)
 mkdir "${DIR}"
@@ -75,6 +76,18 @@ CLEAN='
     while :; do sleep 0.1; done
 '
 
+# Both processes are stopped when PRoot gets SIGTERM, as a job suspended
+# with ^Z.
+STOPPED='
+    stop() {
+        sh -c "kill -STOP \$PPID"
+        while :; do sleep 0.1; done
+    }
+    (trap "echo caught >> \"$1\"; exit" TERM; echo ready > "$1"; stop) &
+    trap "wait; echo saved >> \"$1\"; exit 7" TERM
+    stop
+'
+
 # Both processes ignore SIGTERM, and new ones appear all the time.
 IGNORE='
     trap "" TERM
@@ -133,6 +146,14 @@ check() {
     kill -s TERM -- -${PROOT_PID}
     check_end 20 7
     [ "$(grep -c saved "${FILE}")" = 8 ] || fail "clean-up ended in the group"
+
+    for TARGET in "" -; do
+        start "${STOPPED}"
+        sleep 0.2
+        kill -s TERM -- ${TARGET}${PROOT_PID}
+        check_end 20 7
+        [ "$(echo $(cat "${FILE}"))" = "ready caught saved" ] || fail "no clean-up once stopped"
+    done
 
     start "${LAST}"
     kill -s TERM ${PROOT_PID}

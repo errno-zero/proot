@@ -393,8 +393,14 @@ static void end_tracees(void)
 		 * get it: they may do this clean-up.  */
 		for (tracee = get_first_tracee(); tracee != NULL; tracee = LIST_NEXT(tracee, link)) {
 			if (tracee->exe != NULL && !tracee->clone
-			    && tracee->sigterm_ms < sigterm_ms - SIGTERM_DELAY_MS)
+			    && tracee->sigterm_ms < sigterm_ms - SIGTERM_DELAY_MS) {
 				(void) kill(tracee->pid, SIGTERM);
+
+				/* A stopped process doesn't react to
+				 * SIGTERM until it is resumed.  */
+				if (tracee->is_group_stopped)
+					(void) kill(tracee->pid, SIGCONT);
+			}
 		}
 	}
 	else if (ending == SIGTERM_PASSED_ON && get_first_tracee() != NULL
