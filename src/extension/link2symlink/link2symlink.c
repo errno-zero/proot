@@ -3471,10 +3471,10 @@ static void translated_path(Extension *extension, char translated_path[PATH_MAX]
  *      (Syscall should be marked as failed without further actions)
  */
 static int handle_linkat_from_proc_fd(Tracee *tracee) {
-	/* Read source path, return if it doesn't belong to /proc  */
+	/* Read source path, return if it is empty or doesn't belong to /proc  */
 	char proc_path[128];
 	ssize_t size = read_string(tracee, proc_path, peek_reg(tracee, CURRENT, SYSARG_2), sizeof(proc_path));
-	if (size <= 0 || size >= (ssize_t) sizeof(proc_path)) {
+	if (size <= 1 || size >= (ssize_t) sizeof(proc_path)) {
 		return 0;
 	}
 	if (compare_paths(proc_path, "/proc") != PATH2_IS_PREFIX) {
