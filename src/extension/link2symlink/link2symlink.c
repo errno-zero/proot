@@ -2242,6 +2242,9 @@ static int get_entry_type(const Tracee *tracee, const char path[PATH_MAX])
 
 	lock = lock_chains(intermediate);
 	status = get_faked_hard_link_type(tracee, path);
+	/* It may have been removed before PRoot got the lock.  */
+	if (status < 0 && my_readlink(path, intermediate) < 0)
+		status = DT_UNKNOWN;
 	unlock_chains(lock);
 
 	return status;
