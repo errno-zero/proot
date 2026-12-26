@@ -151,6 +151,11 @@ static size_t fd_cache_index;
  */
 static char l2s_directory[PATH_MAX];
 static size_t l2s_directory_length;
+
+/* The same without symbolic links, as it was when PRoot started: no
+ * tracee can have replaced it by then.  Empty if it didn't exist.  */
+static char real_l2s_directory[PATH_MAX];
+
 static int l2s_directory_fd = -1;
 static bool l2s_directory_known;
 
@@ -186,6 +191,9 @@ static bool get_l2s_directory(void)
 	memcpy(l2s_directory, value, length);
 	l2s_directory[length] = '\0';
 	l2s_directory_length = length;
+
+	if (realpath(l2s_directory, real_l2s_directory) == NULL)
+		real_l2s_directory[0] = '\0';
 
 	return true;
 }
@@ -1034,26 +1042,54 @@ static int read_chain_link(const char path[PATH_MAX], char target[PATH_MAX])
 }
 
 /**
- * Tell whether the host path @path -- what a faked hard link or an
- * intermediate points to -- belongs to the guest of @tracee, that is,
- * whether it lies in its rootfs, in a binding or in the l2s directory.
- * These links record absolute host paths, so the ones in a copy of a
- * rootfs still point to the chains of the original.  Those paths are
- * canonicalized, except the l2s directory, which is spelled the way it
- * was given: any other one with ".." was not made by this extension.
+ * Tell whether @target -- a host path, what the faked hard link or the
+ * intermediate @link points to -- belongs to the guest of @tracee, that
+ * is, whether it lies in its rootfs, in a binding or in the l2s
+ * directory.  These links record absolute host paths, so the ones in a
+ * copy of a rootfs still point to the chains of the original.
+ *
+ * What counts is where @target really leads: the kernel is going to
+ * follow each symbolic link in this path on the host, and the tracee can
+ * make one that leads anywhere, in place of the l2s directory as well.
  */
-static bool belongs_to_guest(const Tracee *tracee, const char path[PATH_MAX])
+static bool belongs_to_guest(const Tracee *tracee, const char link[PATH_MAX],
+			const char target[PATH_MAX])
 {
-	if (path[0] != '/')
+	char directory[PATH_MAX];
+	char path[PATH_MAX];
+	const char *name;
+	size_t length;
+
+	name = strrchr(target, '/');
+	if (target[0] != '/' || name == NULL)
 		return false;
 
-	if (   get_l2s_directory()
-	    && strncmp(path, l2s_directory, l2s_directory_length) == 0
-	    && path[l2s_directory_length] == '/')
-		return strstr(path + l2s_directory_length, "/../") == NULL;
+	/* The usual case: @link belongs to the guest, and its path is
+	 * canonicalized.  */
+	if (have_same_directory_name(link, target))
+		return true;
 
-	if (strstr(path, "/../") != NULL)
+	/* The directory of "/name" is "/".  */
+	length = (name == target ? 1 : name - target);
+	memcpy(directory, target, length);
+	directory[length] = '\0';
+
+	if (realpath(directory, path) == NULL) {
+		/* The tracee can't reach it either, but its former path
+		 * tells whose chain this was.  One with ".." was not made
+		 * by this extension.  */
+		if (strstr(target, "/../") != NULL)
+			return false;
+		strcpy(path, directory);
+	}
+
+	if (get_l2s_directory() && strcmp(path, real_l2s_directory) == 0)
+		return true;
+
+	length = strlen(path);
+	if (length + strlen(name) >= PATH_MAX)
 		return false;
+	strcpy(path + (length == 1 ? 0 : length), name);
 
 	return belongs_to_guestfs(tracee, path) || get_path_binding(tracee, HOST, path) != NULL;
 }
@@ -1084,7 +1120,7 @@ static int read_faked_hard_link(const Tracee *tracee, const char link[PATH_MAX],
 	if (strncmp(name, PREFIX, strlen(PREFIX)) != 0)
 		return -EINVAL;
 
-	if (!belongs_to_guest(tracee, intermediate))
+	if (!belongs_to_guest(tracee, link, intermediate))
 		return -EINVAL;
 
 	return 0;
@@ -1115,7 +1151,7 @@ static int resolve_faked_hard_link(const Tracee *tracee, const char link[PATH_MA
 
 	status = read_chain_link(intermediate, final);
 	if (status == 0)
-		return belongs_to_guest(tracee, final) ? 0 : -EINVAL;
+		return belongs_to_guest(tracee, intermediate, final) ? 0 : -EINVAL;
 	if (status != -EINVAL || !is_intermediate_of(link, intermediate))
 		return status;
 
@@ -1141,7 +1177,7 @@ static int read_intermediate(const Tracee *tracee, const char intermediate[PATH_
 
 	/* Not a chain this extension made: there is no count to read in
 	 * this name, and nothing to rename or to delete on its behalf.  */
-	if (!is_l2s_file(final) || !belongs_to_guest(tracee, final))
+	if (!is_l2s_file(final) || !belongs_to_guest(tracee, intermediate, final))
 		return -ENOENT;
 
 	return 0;
@@ -1530,7 +1566,7 @@ static void remember_dereferenced_link(Extension *extension, const char *link, c
 
 	/* Nor is an ordinary symbolic link to such a name one, c.f.
 	 * read_faked_hard_link().  */
-	if (!belongs_to_guest(TRACEE(extension), referee))
+	if (!belongs_to_guest(TRACEE(extension), link, referee))
 		return;
 
 	config = get_config(extension, true);
@@ -1690,7 +1726,7 @@ static int move_and_symlink_locked_path(Tracee *tracee, Reg sysarg, Reg link_tar
 			name++;
 
 		if (   strncmp(name, PREFIX, strlen(PREFIX)) == 0
-		    && belongs_to_guest(tracee, intermediate)) {
+		    && belongs_to_guest(tracee, original, intermediate)) {
 			first_link = 0;
 
 			/* An intermediate named directly is one more name
@@ -2882,7 +2918,7 @@ static int handle_sysexit_end(Extension *extension)
 		else
 			name++;
 
-		if (strncmp(name, PREFIX, strlen(PREFIX)) != 0 || !belongs_to_guest(tracee, intermediate))
+		if (strncmp(name, PREFIX, strlen(PREFIX)) != 0 || !belongs_to_guest(tracee, original, intermediate))
 			return 0;
 
 		intermediate_proc:
@@ -3486,6 +3522,9 @@ int link2symlink_callback(Extension *extension, ExtensionEvent event,
 			FILTERED_SYSNUM_END,
 		};
 		extension->filtered_sysnums = filtered_sysnums;
+
+		/* Before the first tracee can change it.  */
+		(void) get_l2s_directory();
 		return 0;
 	}
 
