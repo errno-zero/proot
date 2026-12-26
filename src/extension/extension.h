@@ -82,6 +82,14 @@ typedef enum {
 	 * tracee.  */
 	SYSCALL_ENTER_END,
 
+	/* The tracee enters a syscall that neither PRoot nor any of its
+	 * extensions has cancelled: this is when an extension has to do
+	 * what it does in place of the kernel, since another one may
+	 * still refuse the syscall at SYSCALL_ENTER_END.  If the extension
+	 * returns < 0, then PRoot cancels the syscall and reports this
+	 * errno to the tracee.  */
+	SYSCALL_ENTER_ACCEPTED,
+
 	/* The tracee exits a syscall, and PRoot hasn't do anything
 	 * yet.  If the extension returns > 0, then PRoot skips its
 	 * own handling.  If the extension returns < 0, then PRoot
