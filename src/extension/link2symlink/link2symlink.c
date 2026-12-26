@@ -3562,6 +3562,19 @@ error:
 }
 
 /**
+ * Replace @host_path with its intermediate if it is a file this extension
+ * has moved into the l2s directory: this one gets another name each time
+ * its link count changes, whereas the intermediate always leads to it.
+ */
+static void binding_host_path(const Tracee *tracee, char host_path[PATH_MAX])
+{
+	char intermediate[PATH_MAX];
+
+	if (is_l2s_file(host_path) && find_intermediate(tracee, host_path, intermediate) == 0)
+		strcpy(host_path, intermediate);
+}
+
+/**
  * Handler for linkat(..., "/proc/X/fd/Y", ..., AT_SYMLINK_FOLLOW)
  *
  * Returns:
@@ -3860,6 +3873,10 @@ int link2symlink_callback(Extension *extension, ExtensionEvent event,
 
 	case EXECVE_PROC_EXE:
 		execve_proc_exe(extension, (struct execve_proc_exe_state *) data1);
+		return 0;
+
+	case BINDING_HOST_PATH:
+		binding_host_path(TRACEE(extension), (char *) data1);
 		return 0;
 
 	case INHERIT_PARENT:

@@ -185,6 +185,12 @@ typedef enum {
 	 * report.  An extension may replace the guest path when the host path
 	 * names internal storage rather than the path the tracee executed.  */
 	EXECVE_PROC_EXE,
+
+	/* PRoot is about to bind the host path "(char *) data1", which is
+	 * translated and can hold PATH_MAX bytes.  An extension may replace
+	 * it if the file won't keep this path as long as the binding lasts,
+	 * as link2symlink does for the files whose link count changes.  */
+	BINDING_HOST_PATH,
 } ExtensionEvent;
 
 #define CLONE_RECONF ((word_t) -1)
