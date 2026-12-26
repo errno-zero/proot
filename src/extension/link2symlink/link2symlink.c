@@ -1728,6 +1728,7 @@ static int move_and_symlink_locked_path(Tracee *tracee, Reg sysarg, Reg link_tar
 	int status;
 	int link_count;
 	int first_link = 1;
+	bool is_exchanged;
 	int intermediate_suffix = 1;
 
 	/* Note: this path was already canonicalized.  */
@@ -1896,17 +1897,26 @@ static int move_and_symlink_locked_path(Tracee *tracee, Reg sysarg, Reg link_tar
 		}
 		strcpy(intermediate, new_intermediate);
 
-		/*Move the original content to the new path. */
-		status = l2s_rename(original, final);
-		if (status < 0) {
+		/* Move the original content to the new path, and symlink the
+		 * original path to the intermediate one.  This has to be done
+		 * at once: if PRoot was killed in between, the file had no
+		 * name anymore.  Where it isn't possible, the symbolic link
+		 * at the new path is simply replaced.  */
+		if (l2s_symlink(intermediate, final) < 0) {
 			status = -errno;
+			(void) l2s_unlink(intermediate);
+			return status;
+		}
+		is_exchanged = (l2s_renameat2(original, final, RENAME_EXCHANGE) == 0);
+		if (!is_exchanged && l2s_rename(original, final) < 0) {
+			status = -errno;
+			(void) l2s_unlink(final);
 			(void) l2s_unlink(intermediate);
 			return status;
 		}
 		status = notify_extensions(tracee, LINK2SYMLINK_RENAME, (intptr_t) original, (intptr_t) final);
 
-		/* Symlink the original path to the intermediate one.  */
-		if (status >= 0 && symlink(intermediate, original) < 0)
+		if (status >= 0 && !is_exchanged && symlink(intermediate, original) < 0)
 			status = -errno;
 
 		/* Otherwise put the file back where it was, unless its name

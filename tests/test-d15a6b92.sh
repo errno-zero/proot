@@ -15,7 +15,7 @@ if ! gcc "${SCRIPT_DIR}/link_unlink.c" -o "${DIR}/link_unlink" >/dev/null 2>&1; 
     rm -rf "${DIR}"
     exit 125
 fi
-gcc -shared -fPIC "${SCRIPT_DIR}/slow_symlink.c" -o "${DIR}/slow_symlink.so" >/dev/null 2>&1 || true
+gcc -shared -fPIC "${SCRIPT_DIR}/killed_rename.c" -ldl -o "${DIR}/slow.so" >/dev/null 2>&1 || true
 
 set +e
 RESULT=
@@ -46,17 +46,22 @@ for WHERE in next former separate; do
     RESULT="${RESULT}$(${PROOT} -l sh -c 'cat file kept; stat -c %h file; rm file kept; ls -A . ../l2s' | tr '\n' ' ')"
 done
 
-# The first hard link of a file moves it, then makes a symbolic link in its
-# place.  Another PRoot that links this file in the meantime doesn't miss it.
-if [ -e "${DIR}/slow_symlink.so" ]; then
+# Where two files can't be exchanged, the first hard link of a file moves it,
+# then makes a symbolic link in its place.  Another PRoot that links this
+# file in the meantime doesn't miss it.
+if [ -e "${DIR}/slow.so" ]; then
     for WHERE in next separate; do
         [ ${WHERE} = next ] && unset PROOT_L2S_DIR || export PROOT_L2S_DIR="${DIR}/l2s"
         cd "${DIR}/${WHERE}"
         echo data > file
-        ${PROOT} -l sh -c 'echo > ready; while [ -e file ]; do :; done; ln file a' &
+        ${PROOT} -l sh -c '
+            echo > ready; I=0
+            while [ -e file ] && [ $I -lt 100000 ]; do I=$((I + 1)); done
+            ln file a
+        ' &
         PID=$!
         while [ ! -e ready ]; do sleep 0.1; done
-        env LD_PRELOAD="${DIR}/slow_symlink.so" ${PROOT} -l ln file b
+        env LD_PRELOAD="${DIR}/slow.so" SLOW=1 NO_EXCHANGE=1 ${PROOT} -l ln file b
         wait ${PID}
         RESULT="${RESULT}$? $(${PROOT} -l sh -c 'cat a; stat -c %h file; rm file a b ready' | tr '\n' ' ')"
     done
