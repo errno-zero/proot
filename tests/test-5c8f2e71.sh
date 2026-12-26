@@ -16,18 +16,15 @@ if ! gcc "${SCRIPT_DIR}/open_while_replaced.c" -o "${DIR}/open_while_replaced" >
     exit 125
 fi
 
-# A file can still be missed: its name may be replaced with a hard link, and
-# then again, before the kernel looks for it.  This is unlikely, one of
-# these runs may fail, but several of them do without this fix.
-NB_FAILED=0
+FAILED=0
 for HOW in replace remove; do
     for I in 1 2 3 4 5 6 7 8; do
         mkdir "${DIR}/open"
-        ${PROOT} -l "${DIR}/open_while_replaced" "${DIR}/open" 2000 ${HOW} || NB_FAILED=$((NB_FAILED + 1))
+        ${PROOT} -l "${DIR}/open_while_replaced" "${DIR}/open" 2000 ${HOW} || FAILED=1
         rm -rf "${DIR}/open"
     done
 done
 
 rm -rf "${DIR}"
 
-[ ${NB_FAILED} -le 1 ]
+exit ${FAILED}

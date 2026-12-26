@@ -70,6 +70,14 @@ typedef struct {
 	 * was redirected away from.  Empty otherwise.  */
 	char pending_link[PATH_MAX];
 
+	/* Host path of the ordinary file the syscall being processed is
+	 * about, if it may become a faked hard link before the kernel looks
+	 * for it, c.f. remember_ordinary_file().  Empty otherwise.  */
+	char pending_file[PATH_MAX];
+
+	/* The error that tells it did, or 0 if there's more to check.  */
+	int pending_error;
+
 	/* Whether this syscall is about to be made again because its file
 	 * was moved, c.f. repeat_missed_syscall(), and how many times it
 	 * already was.  */
@@ -306,6 +314,25 @@ static int l2s_rename(const char *old_path, const char *new_path)
 	 * l2s directory -- the file being moved into it, typically.  */
 	return renameat(old_dir_fd < 0 ? AT_FDCWD : old_dir_fd, old_name,
 			new_dir_fd < 0 ? AT_FDCWD : new_dir_fd, new_name);
+}
+
+/* Whether a tracee is making a syscall again, c.f. repeat_missed_syscall().  */
+static bool is_repeating;
+
+/**
+ * Let the tracee that is making its syscall again, if there's one, find
+ * its file before PRoot moves this file once more.  Two tracees could get
+ * in step otherwise: each time one of them was about to open a file, PRoot
+ * had just handled the next change the other one made to it.  This lasted
+ * for up to a hundred attempts, the most repeat_missed_syscall() makes.
+ */
+static void wait_for_repeated_syscall(void)
+{
+	if (!is_repeating)
+		return;
+
+	is_repeating = false;
+	usleep(1000);
 }
 
 /* Whether PRoot holds the lock lock_chains() takes.  */
@@ -677,6 +704,18 @@ static bool is_temporary_link(const char path[PATH_MAX])
 	return name != NULL && strncmp(name + 1, PREFIX, strlen(PREFIX)) == 0;
 }
 
+/* When a link count has last changed, in seconds, or 0 if none did.  PRoot
+ * only knows about its own changes, and about those of another one that
+ * made a tracee miss its file.  */
+static time_t last_change;
+
+static time_t get_seconds(void)
+{
+	struct timespec now;
+
+	return clock_gettime(CLOCK_MONOTONIC_COARSE, &now) == 0 ? now.tv_sec : 0;
+}
+
 /**
  * Give @final, the file of the chain of @intermediate, the name that
  * records @link_count, and have @intermediate point to it.
@@ -709,6 +748,7 @@ static int set_link_count(Tracee *tracee, const char intermediate[PATH_MAX],
 
 	if (l2s_rename(final, new_final) < 0)
 		return -errno;
+	last_change = get_seconds();
 
 	status = notify_extensions(tracee, LINK2SYMLINK_RENAME, (intptr_t) final, (intptr_t) new_final);
 	if (status >= 0)
@@ -1868,6 +1908,7 @@ static int move_and_symlink_path(Tracee *tracee, Reg sysarg, Reg link_target_sys
 	else
 		chain = original;
 
+	wait_for_repeated_syscall();
 	lock = lock_chains(chain);
 	status = move_and_symlink_locked_path(tracee, sysarg, link_target_sysarg);
 	unlock_chains(lock);
@@ -3057,34 +3098,137 @@ static void remember_redirected_link(Extension *extension, const char host_path[
 }
 
 /**
+ * Remember @host_path, the ordinary file the syscall of the tracee of
+ * @extension is about, as long as another process may replace it with a
+ * faked hard link before the kernel looks for it.  The kernel follows this
+ * symbolic link then, and misses its file if the link count changes at
+ * this very moment, c.f. repeat_missed_syscall().
+ *
+ * With O_CREAT, it even made a new file at the former place of the file.
+ * So don't let it create a file that exists already, nor open one that
+ * didn't exist until now: O_EXCL doesn't follow symbolic links.  The tracee
+ * can't see that with fcntl(F_GETFL), unlike O_NOFOLLOW.
+ */
+static void remember_ordinary_file(Extension *extension, const char host_path[PATH_MAX])
+{
+	Tracee *tracee = TRACEE(extension);
+	Link2SymlinkConfig *config;
+	Reg flags_sysarg = SYSARG_2;
+	word_t flags = 0;
+	struct stat statl;
+	bool creates;
+	int error = 0;
+
+	/* PRoot translates paths for itself at the exit stage.  */
+	if (!IS_IN_SYSENTER(tracee))
+		return;
+
+	switch (get_sysnum(tracee, CURRENT)) {
+	case PR_creat:
+		flags = O_CREAT | O_WRONLY | O_TRUNC;
+		break;
+
+	case PR_open:
+		flags = peek_reg(tracee, CURRENT, flags_sysarg);
+		break;
+
+	case PR_openat:                    /* This is openat2(2) too.  */
+		flags_sysarg = SYSARG_3;
+		flags = peek_reg(tracee, CURRENT, flags_sysarg);
+		break;
+
+	default:
+		break;
+	}
+	creates = ((flags & O_CREAT) != 0 && (flags & (O_EXCL | O_PATH | O_DIRECTORY)) == 0);
+
+	/* The exit stage takes time, most syscalls don't need it.  */
+	if (!creates && (last_change == 0 || get_seconds() - last_change > 1))
+		return;
+
+	config = get_config(extension, true);
+	if (config == NULL || config->nb_repetitions >= 100)
+		return;
+
+	if (creates) {
+		if (l2s_lstat(host_path, &statl) == 0) {
+			/* The kernel only refuses to open a directory
+			 * because of O_CREAT.  */
+			if (S_ISDIR(statl.st_mode) || S_ISLNK(statl.st_mode))
+				return;
+			flags &= ~(word_t) O_CREAT;
+			error = -ENOENT;
+		}
+		else if (errno == ENOENT) {
+			flags |= O_EXCL;
+			error = -EEXIST;
+		}
+		else
+			return;
+
+		/* The exit stage restores the registers.  */
+		if (get_sysnum(tracee, CURRENT) == PR_creat) {
+			poke_reg(tracee, SYSARG_3, peek_reg(tracee, CURRENT, SYSARG_2));
+			set_sysnum(tracee, PR_open);
+		}
+		poke_reg(tracee, flags_sysarg, flags);
+	}
+
+	strcpy(config->pending_file, host_path);
+	config->pending_error = error;
+
+	/* C.f. remember_redirected_link().  */
+	if (is_stat_syscall(get_sysnum(tracee, ORIGINAL)))
+		return;
+
+	tracee->sysexit_pending = true;
+	tracee->restart_how = PTRACE_SYSCALL;
+}
+
+/**
  * Have the tracee of @extension make its syscall again if the kernel
  * didn't find the file this syscall was redirected to although it
  * exists: it got another name in the meantime, because its link count
  * has changed.  Do the same if the tracee named a faked hard link that
  * was removed or replaced with another file: the latter is the one to
  * use then, or a new one has to be created, c.f. open_existing_file().
+ * And do it if an ordinary file was replaced with a faked hard link, or
+ * appeared, before the kernel looked for it, c.f. remember_ordinary_file().
  */
 static void repeat_missed_syscall(Extension *extension)
 {
 	Tracee *tracee = TRACEE(extension);
 	Link2SymlinkConfig *config;
+	struct stat statl;
+	int result;
 
 	config = get_config(extension, false);
-	if (config == NULL || config->pending_link[0] == '\0')
+	if (config == NULL || config->nb_repetitions >= 100)
 		return;
 
-	if ((int) peek_reg(tracee, CURRENT, SYSARG_RESULT) != -ENOENT)
+	/* The error may be about something else, so don't do it forever.  */
+	result = (int) peek_reg(tracee, CURRENT, SYSARG_RESULT);
+	if (config->pending_link[0] != '\0') {
+		if (result != -ENOENT || is_broken_link(tracee, config->pending_link))
+			return;
+	}
+	else if (config->pending_file[0] == '\0')
 		return;
-
-	/* This error may be about something else.  */
-	if (config->nb_repetitions >= 100)
-		return;
-
-	if (is_broken_link(tracee, config->pending_link))
-		return;
+	else if (config->pending_error != 0) {
+		if (result != config->pending_error)
+			return;
+	}
+	else {
+		/* Most often, there is no such file.  */
+		if (   result != -ENOENT
+		    || l2s_lstat(config->pending_file, &statl) < 0
+		    || is_broken_link(tracee, config->pending_file))
+			return;
+	}
 
 	config->is_repeated = true;
 	tracee->repeat_syscall = true;
+	last_change = get_seconds();
 }
 
 /**
@@ -3196,8 +3340,13 @@ static void translated_path(Extension *extension, char translated_path[PATH_MAX]
 	}
 
 	/* The program is opened by PRoot, then by its loader.  */
-	if (sysnum != PR_execve && sysnum != PR_execveat)
+	if (sysnum == PR_execve || sysnum == PR_execveat)
+		return;
+
+	if (is_l2s_file(translated_path))
 		remember_redirected_link(extension, translated_path);
+	else if (!may_be_symlink)
+		remember_ordinary_file(extension, translated_path);
 }
 
 /**
@@ -3346,8 +3495,11 @@ int link2symlink_callback(Extension *extension, ExtensionEvent event,
 		Link2SymlinkConfig *config = get_config(extension, false);
 		if (config != NULL) {
 			config->pending_link[0] = '\0';
+			config->pending_file[0] = '\0';
 			config->removed_link[0] = '\0';
 			config->nb_repetitions = config->is_repeated ? config->nb_repetitions + 1 : 0;
+			if (config->is_repeated)
+				is_repeating = true;
 			config->is_repeated = false;
 		}
 
