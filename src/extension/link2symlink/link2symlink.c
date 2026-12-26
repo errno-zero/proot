@@ -2782,7 +2782,8 @@ static void handle_rmdir_exit(Tracee *tracee, Reg sysarg)
 /**
  * Copy in @path the host path of the file the descriptor @fd of
  * @tracee refers to, c.f. readlink_proc_pid_fd().  This function
- * returns -errno if an error occured, otherwise 0.
+ * returns -errno if an error occured, or if this file was removed:
+ * another one may have got its path since.  Otherwise it returns 0.
  */
 static int read_descriptor_path(const Tracee *tracee, int fd, char path[PATH_MAX])
 {
@@ -2798,7 +2799,7 @@ static int read_descriptor_path(const Tracee *tracee, int fd, char path[PATH_MAX
 	length = strlen(path);
 	if (   length > strlen(DELETED_SUFFIX)
 	    && strcmp(path + length - strlen(DELETED_SUFFIX), DELETED_SUFFIX) == 0)
-		path[length - strlen(DELETED_SUFFIX)] = '\0';
+		return -ENOENT;
 
 	return 0;
 }
