@@ -595,6 +595,7 @@ static void emulate_mount(Tracee *tracee, const char *src_user,
 	}
 
 	chop_finality(host_path);
+	(void) notify_extensions(tracee, BINDING_HOST_PATH, (intptr_t) host_path, 0);
 
 	if (insort_binding3(tracee, tracee->fs, host_path, guest_path) != NULL
 	    && (flags & MS_BIND) != 0)

@@ -35,6 +35,7 @@
 #include "path/path.h"
 #include "path/canon.h"
 #include "path/temp.h"
+#include "extension/extension.h"
 #include "cli/note.h"
 
 #include "compat.h"
@@ -1042,6 +1043,9 @@ static void initialize_binding(Tracee *tracee, Binding *binding)
 	}
 
 	binding->guest.length = strlen(binding->guest.path);
+
+	(void) notify_extensions(tracee, BINDING_HOST_PATH, (intptr_t) binding->host.path, 0);
+	binding->host.length = strlen(binding->host.path);
 
 	insort_binding2(tracee, binding);
 }
