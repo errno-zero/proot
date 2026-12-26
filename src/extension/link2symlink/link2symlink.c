@@ -6,8 +6,10 @@
 #include <sys/types.h> /* lstat(2), */
 #include <sys/stat.h>  /* lstat(2), */
 #include <sys/file.h>  /* flock(2), */
+#include <sys/syscall.h> /* SYS_renameat2, */
 #include <sys/ptrace.h>/* PTRACE_SYSCALL, */
 #include <errno.h>     /* E*, */
+#include <signal.h>    /* sigaction(2), SIGSYS, */
 #include <limits.h>    /* PATH_MAX, */
 #include <ctype.h>     /* isdigit, */
 #include <stdbool.h>   /* bool, true, false, */
@@ -83,13 +85,6 @@ typedef struct {
 	 * already was.  */
 	bool is_repeated;
 	int nb_repetitions;
-
-	/* Host path of the faked hard link the syscall being processed
-	 * is about to remove -- unlink(2), or rename(2) onto it -- and
-	 * the intermediate it points to, c.f. remember_removed_link().
-	 * Empty otherwise.  */
-	char removed_link[PATH_MAX];
-	char removed_intermediate[PATH_MAX];
 } Link2SymlinkConfig;
 
 /**
@@ -341,6 +336,62 @@ static void wait_for_repeated_syscall(void)
 
 	is_repeating = false;
 	usleep(1000);
+}
+
+static volatile sig_atomic_t sigsys_received;
+
+static void remember_sigsys(int signum UNUSED)
+{
+	sigsys_received = 1;
+}
+
+/**
+ * Tell whether PRoot itself can use renameat2(2).  Android allows it for
+ * apps since it has a seccomp policy for them, but another one may raise
+ * SIGSYS, which would kill PRoot and all of its tracees.
+ */
+static bool can_use_renameat2(void)
+{
+	static bool is_known = false;
+	static bool is_usable = false;
+#ifdef SYS_renameat2
+	const struct sigaction action = { .sa_handler = remember_sigsys };
+	struct sigaction former_action;
+
+	if (!is_known && sigaction(SIGSYS, &action, &former_action) == 0) {
+		/* There's no file with an empty name.  A policy can depend
+		 * on the flags: the C library of Android uses this syscall
+		 * without them for rename(3).  */
+		is_usable = (   syscall(SYS_renameat2, AT_FDCWD, "", AT_FDCWD, "", RENAME_EXCHANGE) < 0
+			     && errno == ENOENT && !sigsys_received);
+		(void) sigaction(SIGSYS, &former_action, NULL);
+	}
+#endif
+	is_known = true;
+	return is_usable;
+}
+
+/* With ENOSYS if PRoot can't use it.  */
+static int l2s_renameat2(const char *old_path, const char *new_path, unsigned int flags)
+{
+#ifdef SYS_renameat2
+	const char *old_name;
+	const char *new_name;
+	int old_dir_fd;
+	int new_dir_fd;
+
+	if (can_use_renameat2()) {
+		if (l2s_entry(old_path, &old_dir_fd, &old_name) < 0)
+			return -1;
+		if (l2s_entry(new_path, &new_dir_fd, &new_name) < 0)
+			return -1;
+
+		return syscall(SYS_renameat2, old_dir_fd < 0 ? AT_FDCWD : old_dir_fd, old_name,
+			new_dir_fd < 0 ? AT_FDCWD : new_dir_fd, new_name, flags);
+	}
+#endif
+	errno = ENOSYS;
+	return -1;
 }
 
 /* Whether PRoot holds the lock lock_chains() takes.  */
@@ -2005,57 +2056,16 @@ static int decrement_intermediate_count(Tracee *tracee, const char original[PATH
 }
 
 /**
- * Remember the faked hard link @sysarg names, if it is one, as the name
- * the syscall being processed is about to remove.  Its count is
- * decremented by forget_removed_link() once the kernel has actually
- * removed that name: doing it beforehand deleted the data along with
- * the last link even when the syscall then failed, and otherwise left
- * the count one too low -- that is, the data deleted later on while a
- * name of it still existed.  This function returns -errno if an error
- * occured, otherwise 0.
- */
-static int remember_removed_link(Extension *extension, Reg sysarg)
-{
-	Tracee *tracee = TRACEE(extension);
-	Link2SymlinkConfig *config;
-	char link[PATH_MAX];
-	char intermediate[PATH_MAX];
-	ssize_t size;
-
-	/* Note: this path was already canonicalized.  */
-	size = read_string(tracee, link, peek_reg(tracee, CURRENT, sysarg), PATH_MAX);
-	if (size < 0)
-		return size;
-	if (size >= PATH_MAX)
-		return -ENAMETOOLONG;
-
-	if (read_faked_hard_link(tracee, link, intermediate) < 0)
-		return 0;
-
-	config = get_config(extension, true);
-	if (config == NULL)
-		return -ENOMEM;
-
-	strcpy(config->removed_link, link);
-	strcpy(config->removed_intermediate, intermediate);
-
-	return 0;
-}
-
-/**
  * Copy in @chain the path of the intermediate of the chain @path -- a
  * host path -- belongs to: the one a faked hard link points to, or the
- * intermediate @path is, or the one of the final file @path is -- only
- * the latter when @symlink_checked, as the caller already knows @path
- * is no symbolic link to a name of this extension.  This function
- * returns -errno if @path belongs to no chain, otherwise 0.
+ * intermediate @path is, or the one of the final file @path is.  This
+ * function returns -errno if @path belongs to no chain, otherwise 0.
  */
-static int get_chain(const Tracee *tracee, const char path[PATH_MAX], char chain[PATH_MAX],
-		bool symlink_checked)
+static int get_chain(const Tracee *tracee, const char path[PATH_MAX], char chain[PATH_MAX])
 {
 	size_t length;
 
-	if (!symlink_checked && read_faked_hard_link(tracee, path, chain) == 0) {
+	if (read_faked_hard_link(tracee, path, chain) == 0) {
 		if (is_intermediate_of(path, chain))
 			strcpy(chain, path);
 		return 0;
@@ -2072,129 +2082,14 @@ static int get_chain(const Tracee *tracee, const char path[PATH_MAX], char chain
 }
 
 /**
- * Prepare the rename(2) of the path @old_sysarg names to the one
- * @new_sysarg names, with the renameat2(2) @flags.  This function
- * returns -errno if an error occured, otherwise 0.
- */
-static int prepare_rename(Extension *extension, Reg old_sysarg, Reg new_sysarg, word_t flags)
-{
-	Tracee *tracee = TRACEE(extension);
-	Link2SymlinkConfig *config;
-	char old_path[PATH_MAX];
-	char new_path[PATH_MAX];
-	char old_chain[PATH_MAX];
-	char new_chain[PATH_MAX];
-	bool old_internal;
-	bool new_internal;
-	int status;
-
-	/* Note: these paths were already canonicalized.  */
-	status = read_path(tracee, old_path, peek_reg(tracee, CURRENT, old_sysarg));
-	if (status < 0)
-		return status;
-
-	status = read_path(tracee, new_path, peek_reg(tracee, CURRENT, new_sysarg));
-	if (status < 0)
-		return status;
-
-	/* The files of a chain have to stay where the names of their
-	 * file point to: moving one away, or replacing it, left all
-	 * these names dangling.  The tracee reaches them only by their
-	 * own names, as they are not listed, c.f. is_internal_file().  */
-	old_internal = is_internal_file(old_path, DT_UNKNOWN);
-	new_internal = is_internal_file(new_path, DT_UNKNOWN);
-
-	/* Neither of these removes the new name: RENAME_NOREPLACE fails
-	 * when it exists, RENAME_EXCHANGE gives it to the old file.  */
-	if ((flags & (RENAME_NOREPLACE | RENAME_EXCHANGE)) != 0) {
-		if (old_internal || ((flags & RENAME_EXCHANGE) != 0 && new_internal))
-			return -EBUSY;
-		return 0;
-	}
-
-	status = remember_removed_link(extension, new_sysarg);
-	if (status < 0)
-		return status;
-
-	/* The chain of the new name, if any: a faked hard link or an
-	 * intermediate -- both remembered above as symbolic links to a
-	 * name of this extension -- or a final file.  */
-	config = get_config(extension, false);
-	if (config != NULL && config->removed_link[0] != '\0') {
-		if (is_intermediate_of(config->removed_link, config->removed_intermediate))
-			strcpy(new_chain, config->removed_link);
-		else
-			strcpy(new_chain, config->removed_intermediate);
-	}
-	else if (get_chain(tracee, new_path, new_chain, true) < 0)
-		return old_internal ? -EBUSY : 0;
-
-	if (get_chain(tracee, old_path, old_chain, false) < 0 || !is_same_entry(old_chain, new_chain)) {
-		if (!old_internal && !new_internal)
-			return 0;
-
-		if (config != NULL)
-			config->removed_link[0] = '\0';
-		return -EBUSY;
-	}
-
-	/* Both names are links to the same file -- or are the same
-	 * name -- in which case rename(2) does nothing.  The kernel
-	 * sees two different symbolic links though, and would replace
-	 * the new one with the old one, that is, remove the old name.
-	 * The same goes for the files of the chain, which are names of
-	 * that file to the tracee, c.f. resolve_faked_hard_link(): the
-	 * kernel would have replaced the intermediate with a faked hard
-	 * link that points to it, that is, to itself.  Have it rename
-	 * the old name onto itself instead: that is the very same no-op,
-	 * behind the very same checks (EROFS, ...).  */
-	poke_reg(tracee, new_sysarg, peek_reg(tracee, CURRENT, old_sysarg));
-	if (config != NULL)
-		config->removed_link[0] = '\0';
-
-	return 0;
-}
-
-/**
- * Keep the file of a chain @sysarg names, if it does, from being
- * removed: it is no name of its own, but the one all the names of its
- * file go through, c.f. is_internal_file().  Removing it left them all
- * dangling, and the file behind.  The tracee reaches these files only
- * by their own names -- an archive made by an older PRoot may record
- * them, for instance -- and to the tracee they are one more name of
- * their file, c.f. resolve_faked_hard_link(), which isn't counted: its
- * removal leaves the other names as they are.  This function returns 1
- * if the syscall was answered, -errno if an error occured, otherwise 0.
- */
-static int keep_internal_file(Tracee *tracee, Reg sysarg)
-{
-	char path[PATH_MAX];
-	int status;
-
-	/* Note: this path was already canonicalized.  */
-	status = read_path(tracee, path, peek_reg(tracee, CURRENT, sysarg));
-	if (status < 0)
-		return status;
-
-	if (!is_internal_file(path, DT_UNKNOWN))
-		return 0;
-
-	poke_reg(tracee, SYSARG_RESULT, 0);
-	set_sysnum(tracee, PR_void);
-
-	return 1;
-}
-
-/**
  * Decrement the count of the @intermediate of the faked hard link
- * @link, as decrement_intermediate_count() does, now that the kernel
- * has removed @link.  The directory of @link was writable to do so, but
- * maybe only for the duration of that syscall -- that's how fake_id0
- * grants it, c.f. override_permissions() -- and the directory of
- * @intermediate can be another one.  The count is PRoot's own business
- * though, hence the write permission on the latter is granted for the
- * time being when it's lacking.  This function returns -errno if an
- * error occured, otherwise 0.
+ * @link, as decrement_intermediate_count() does, now that @link is
+ * removed.  The directory of @link was writable to do so, but maybe only
+ * for the duration of this syscall -- that's how fake_id0 grants it, c.f.
+ * override_permissions() -- and the directory of @intermediate can be
+ * another one.  The count is PRoot's own business though, hence the write
+ * permission on the latter is granted for the time being when it's
+ * lacking.  This function returns -errno if an error occured, otherwise 0.
  */
 static int decrement_removed_link_count(Tracee *tracee, const char link[PATH_MAX],
 					const char intermediate[PATH_MAX])
@@ -2226,41 +2121,217 @@ static int decrement_removed_link_count(Tracee *tracee, const char link[PATH_MAX
 }
 
 /**
- * Decrement the count of the faked hard link remembered by
- * remember_removed_link(), now that the syscall being processed has
- * returned, if it did remove that name.
+ * Take the locks of the chains the host paths @path1 and @path2 belong
+ * to, c.f. lock_chains(): a single one if they lie in the same directory.
  */
-static void forget_removed_link(Extension *extension)
+static void lock_two_chains(const char path1[PATH_MAX], const char path2[PATH_MAX], int locks[2])
 {
-	Tracee *tracee = TRACEE(extension);
-	Link2SymlinkConfig *config;
-	char value[PATH_MAX];
-	int status;
-	int lock;
+	bool is_first;
 
-	config = get_config(extension, false);
-	if (config == NULL || config->removed_link[0] == '\0')
+	locks[1] = -1;
+	if (in_same_directory(path1, path2)) {
+		locks[0] = lock_chains(path1);
 		return;
-
-	/* The result is not enough on its own: when the outer seccomp
-	 * policy rejects the syscall after its sysenter stop -- under
-	 * PROOT_NO_SECCOMP, typically -- this register holds whatever
-	 * the kernel rolled back into it, not an error, and the exit
-	 * stage of rename(2) even turns that into 0.  The name must be
-	 * gone too, or be another file's after rename(2).  */
-	if ((int) peek_reg(tracee, CURRENT, SYSARG_RESULT) == 0
-	    && (my_readlink(config->removed_link, value) < 0
-		|| strcmp(value, config->removed_intermediate) != 0)) {
-		lock = lock_chains(config->removed_intermediate);
-		status = decrement_removed_link_count(tracee, config->removed_link,
-						      config->removed_intermediate);
-		unlock_chains(lock);
-		if (status < 0)
-			VERBOSE(tracee, 1, "link2symlink: can't decrement the link count of \"%s\", status=%d",
-				config->removed_link, status);
 	}
 
-	config->removed_link[0] = '\0';
+	/* Two PRoots that take the same locks in another order would wait
+	 * for each other.  */
+	is_first = strcmp(path1, path2) < 0;
+	locks[0] = lock_chains(is_first ? path1 : path2);
+	locks[1] = lock_chains(is_first ? path2 : path1);
+
+	/* The missing one may be the one that matters.  */
+	if (locks[0] < 0 || locks[1] < 0)
+		chains_are_locked = false;
+}
+
+/**
+ * Perform unlink(2) of the host path @old_path for @tracee -- or, unless
+ * @new_path is NULL, renameat2(2) of @old_path to @new_path with @flags --
+ * if one of these paths is a faked hard link, and count the name that is
+ * removed this way.
+ *
+ * PRoot has to do it itself, while it holds the lock of the chain.  It used
+ * to let the kernel do it, then it decremented the count.  But if two
+ * processes replaced the same name at once, both had seen the hard link
+ * there, whereas the second one only replaced the file of the first one:
+ * the count was decremented twice, and the data deleted along with the
+ * last but one name.  Moving a name away needs the lock for the same reason,
+ * another process may be about to replace it.
+ *
+ * This function returns -errno if an error occured, otherwise 0.
+ */
+static int change_names(Tracee *tracee, const char *old_path, const char *new_path,
+			unsigned int flags)
+{
+	/* Neither of these flags removes the new name: RENAME_NOREPLACE
+	 * fails when it exists, RENAME_EXCHANGE gives it to the old file.  */
+	const bool removes_name = (flags & (RENAME_NOREPLACE | RENAME_EXCHANGE)) == 0;
+	const char *removed_path = (new_path != NULL ? new_path : old_path);
+	char locked1[PATH_MAX] = "";
+	char locked2[PATH_MAX] = "";
+	char chain1[PATH_MAX];
+	char chain2[PATH_MAX];
+	int locks[2] = { -1, -1 };
+	bool is_removed;
+	bool is_moved;
+	int status;
+	int i;
+
+	/* Another PRoot can change these names until the locks are taken,
+	 * look at them again then.  */
+	for (i = 0; ; i++) {
+		is_removed = (read_faked_hard_link(tracee, removed_path, chain1) == 0);
+		is_moved = (new_path != NULL && read_faked_hard_link(tracee, old_path, chain2) == 0);
+		if (!is_removed && is_moved)
+			strcpy(chain1, chain2);
+		else if (!is_moved)
+			strcpy(chain2, chain1);
+
+		if (   (!is_removed && !is_moved)
+		    || (have_same_directory_name(chain1, locked1) && have_same_directory_name(chain2, locked2))
+		    || i >= 10)
+			break;
+
+		unlock_chains(locks[0]);
+		unlock_chains(locks[1]);
+		strcpy(locked1, chain1);
+		strcpy(locked2, chain2);
+		wait_for_repeated_syscall();
+		lock_two_chains(chain1, chain2, locks);
+	}
+
+	/* Leave it to the kernel.  */
+	if (!is_removed && !is_moved) {
+		status = 0;
+		goto end;
+	}
+
+	if (new_path == NULL)
+		status = l2s_unlink(old_path);
+	else if (flags == 0)
+		status = l2s_rename(old_path, new_path);
+	else
+		status = l2s_renameat2(old_path, new_path, flags);
+	if (status < 0) {
+		/* What PRoot can't use may still work for the tracee.  */
+		status = (flags != 0 && errno == ENOSYS ? 0 : -errno);
+		goto end;
+	}
+
+	/* On ARM, the exit stage doesn't know the old path of rename(2)
+	 * anymore: the result below takes the place of this argument.  */
+	if (new_path != NULL && (flags & RENAME_EXCHANGE) == 0)
+		(void) notify_extensions(tracee, LINK2SYMLINK_RENAME, (intptr_t) old_path, (intptr_t) new_path);
+
+	if (is_removed && removes_name) {
+		status = decrement_removed_link_count(tracee, removed_path, chain1);
+		if (status < 0)
+			VERBOSE(tracee, 1, "link2symlink: can't decrement the link count of \"%s\", status=%d",
+				removed_path, status);
+	}
+
+	poke_reg(tracee, SYSARG_RESULT, 0);
+	set_sysnum(tracee, PR_void);
+	status = 0;
+
+end:
+	unlock_chains(locks[0]);
+	unlock_chains(locks[1]);
+
+	return status;
+}
+
+/**
+ * Handle the rename(2) of the path @old_sysarg names to the one
+ * @new_sysarg names, with the renameat2(2) @flags.  This function
+ * returns -errno if an error occured, otherwise 0.
+ */
+static int handle_rename(Tracee *tracee, Reg old_sysarg, Reg new_sysarg, unsigned int flags)
+{
+	char old_path[PATH_MAX];
+	char new_path[PATH_MAX];
+	char old_chain[PATH_MAX];
+	char new_chain[PATH_MAX];
+	bool old_internal;
+	bool new_internal;
+	int status;
+
+	/* Note: these paths were already canonicalized.  */
+	status = read_path(tracee, old_path, peek_reg(tracee, CURRENT, old_sysarg));
+	if (status < 0)
+		return status;
+
+	status = read_path(tracee, new_path, peek_reg(tracee, CURRENT, new_sysarg));
+	if (status < 0)
+		return status;
+
+	/* The files of a chain have to stay where the names of their
+	 * file point to: moving one away, or replacing it, left all
+	 * these names dangling.  The tracee reaches them only by their
+	 * own names, as they are not listed, c.f. is_internal_file().  */
+	old_internal = is_internal_file(old_path, DT_UNKNOWN);
+	new_internal = is_internal_file(new_path, DT_UNKNOWN);
+
+	/* Neither of these removes the new name: RENAME_NOREPLACE fails
+	 * when it exists, RENAME_EXCHANGE gives it to the old file.  */
+	if ((flags & (RENAME_NOREPLACE | RENAME_EXCHANGE)) != 0) {
+		if (old_internal || ((flags & RENAME_EXCHANGE) != 0 && new_internal))
+			return -EBUSY;
+		return change_names(tracee, old_path, new_path, flags);
+	}
+
+	if (   get_chain(tracee, new_path, new_chain) < 0
+	    || get_chain(tracee, old_path, old_chain) < 0
+	    || !is_same_entry(old_chain, new_chain)) {
+		if (old_internal || new_internal)
+			return -EBUSY;
+		return change_names(tracee, old_path, new_path, flags);
+	}
+
+	/* Both names are links to the same file -- or are the same
+	 * name -- in which case rename(2) does nothing.  The kernel
+	 * sees two different symbolic links though, and would replace
+	 * the new one with the old one, that is, remove the old name.
+	 * The same goes for the files of the chain, which are names of
+	 * that file to the tracee, c.f. resolve_faked_hard_link(): the
+	 * kernel would have replaced the intermediate with a faked hard
+	 * link that points to it, that is, to itself.  Have it rename
+	 * the old name onto itself instead: that is the very same no-op,
+	 * behind the very same checks (EROFS, ...).  */
+	poke_reg(tracee, new_sysarg, peek_reg(tracee, CURRENT, old_sysarg));
+
+	return 0;
+}
+
+/**
+ * Handle the unlink(2) of the path @sysarg names.  The files of a chain
+ * are kept: they are no names of their own, but what all the names of
+ * their file go through, c.f. is_internal_file().  Removing one left them
+ * all dangling, and the file behind.  The tracee reaches these files only
+ * by their own names -- an archive made by an older PRoot may record
+ * them, for instance -- and to the tracee they are one more name of
+ * their file, c.f. resolve_faked_hard_link(), which isn't counted: its
+ * removal leaves the other names as they are.  This function returns
+ * -errno if an error occured, otherwise 0.
+ */
+static int handle_unlink(Tracee *tracee, Reg sysarg)
+{
+	char path[PATH_MAX];
+	int status;
+
+	/* Note: this path was already canonicalized.  */
+	status = read_path(tracee, path, peek_reg(tracee, CURRENT, sysarg));
+	if (status < 0)
+		return status;
+
+	if (!is_internal_file(path, DT_UNKNOWN))
+		return change_names(tracee, path, NULL, 0);
+
+	poke_reg(tracee, SYSARG_RESULT, 0);
+	set_sysnum(tracee, PR_void);
+
+	return 0;
 }
 
 /**
@@ -2949,15 +3020,7 @@ static int handle_sysexit_end(Extension *extension)
 		return 0;
 	}
 
-	case PR_rename:                    //int rename(const char *oldpath, const char *newpath);
-	case PR_renameat:                  //int renameat(int olddirfd, const char *oldpath, int newdirfd, const char *newpath);
-	case PR_renameat2:                 //int renameat2(int olddirfd, const char *oldpath, int newdirfd, const char *newpath, unsigned int flags);
-	case PR_unlink:                    //int unlink(const char *pathname);
-		forget_removed_link(extension);
-		return 0;
-
 	case PR_unlinkat:                  //int unlinkat(int dirfd, const char *pathname, int flags);
-		forget_removed_link(extension);
 		if ((peek_reg(tracee, ORIGINAL, SYSARG_3) & AT_REMOVEDIR) != 0)
 			handle_rmdir_exit(tracee, SYSARG_2);
 		return 0;
@@ -3535,7 +3598,6 @@ int link2symlink_callback(Extension *extension, ExtensionEvent event,
 		if (config != NULL) {
 			config->pending_link[0] = '\0';
 			config->pending_file[0] = '\0';
-			config->removed_link[0] = '\0';
 			config->nb_repetitions = config->is_repeated ? config->nb_repetitions + 1 : 0;
 			if (config->is_repeated)
 				is_repeating = true;
@@ -3545,87 +3607,58 @@ int link2symlink_callback(Extension *extension, ExtensionEvent event,
 		return 0;
 	}
 
-	case SYSCALL_ENTER_END: {
+	case SYSCALL_ENTER_ACCEPTED: {
 		Tracee *tracee = TRACEE(extension);
 
-		/* Nothing to do if this syscall is being discarded
-		 * because its translation failed: its paths are not all
-		 * translated then, and an untranslated one names a file
-		 * of the host, out of the guest rootfs.  */
-		if ((int) data1 < 0)
+		/* PRoot has already answered it.  */
+		if (is_voided_syscall(tracee, CURRENT))
 			return 0;
 
 		switch (get_sysnum(tracee, ORIGINAL)) {
 		case PR_rename:
 			/*int rename(const char *oldpath, const char *newpath);
 			 *If newpath is a psuedo hard link decrement the link count
-			 *once it is replaced, c.f. prepare_rename().
+			 *too, c.f. change_names().
 			 */
 
-			status = prepare_rename(extension, SYSARG_1, SYSARG_2, 0);
-			if (status < 0)
-				return status;
-
-			break;
+			return handle_rename(tracee, SYSARG_1, SYSARG_2, 0);
 
 		case PR_renameat:
 		case PR_renameat2:
 			/*int renameat(int olddirfd, const char *oldpath, int newdirfd, const char *newpath);
 			 *int renameat2(int olddirfd, const char *oldpath, int newdirfd, const char *newpath, unsigned int flags);
 			 *If newpath is a psuedo hard link decrement the link count
-			 *once it is replaced, c.f. prepare_rename().
+			 *too, c.f. change_names().
 			 */
 
-			status = prepare_rename(extension, SYSARG_2, SYSARG_4,
+			return handle_rename(tracee, SYSARG_2, SYSARG_4,
 					get_sysnum(tracee, ORIGINAL) == PR_renameat2
 					? peek_reg(tracee, CURRENT, SYSARG_5) : 0);
-			if (status < 0)
-				return status;
-
-			break;
 
 		case PR_unlink:
 			/* If path points a file that is an symlink to a file that begins
 			 *   with PREFIX, let the file be deleted, but also decrement the
 			 *   hard link count, if it is greater than 1, otherwise delete
-			 *   the original file and intermediate file too -- once the
-			 *   file is deleted, c.f. remember_removed_link().
+			 *   the original file and intermediate file too, c.f.
+			 *   change_names().
 			 */
 
-			status = keep_internal_file(tracee, SYSARG_1);
-			if (status != 0)
-				return status < 0 ? status : 0;
-
-			status = remember_removed_link(extension, SYSARG_1);
-			if (status < 0)
-				return status;
-
-			break;
+			return handle_unlink(tracee, SYSARG_1);
 
 		case PR_unlinkat:
 			/* If this is request to delete directory, don't handle it here.
-			 * directories cannot be hard links.  */
-			if ((peek_reg(tracee, CURRENT, SYSARG_3) & AT_REMOVEDIR) != 0)
-			{
+			 * directories cannot be hard links.  The kernel refuses
+			 * any other flag.  */
+			if ((unsigned int) peek_reg(tracee, CURRENT, SYSARG_3) != 0)
 				return 0;
-			}
 
 			/* If path points a file that is a symlink to a file that begins
 			 *   with PREFIX, let the file be deleted, but also delete the
 			 *   symlink that was created and decremnt the count that is tacked
-			 *   to end of original file -- once the file is deleted, c.f.
-			 *   remember_removed_link().
+			 *   to end of original file, c.f. change_names().
 			 */
 
-			status = keep_internal_file(tracee, SYSARG_2);
-			if (status != 0)
-				return status < 0 ? status : 0;
-
-			status = remember_removed_link(extension, SYSARG_2);
-			if (status < 0)
-				return status;
-
-			break;
+			return handle_unlink(tracee, SYSARG_2);
 
 		case PR_link:
 			/* Convert:

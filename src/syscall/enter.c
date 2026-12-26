@@ -4194,5 +4194,11 @@ end:
 		set_sysnum(tracee, PR_void);
 	}
 
+	if (status >= 0) {
+		status2 = notify_extensions(tracee, SYSCALL_ENTER_ACCEPTED, 0, 0);
+		if (status2 < 0)
+			status = status2;
+	}
+
 	return status;
 }

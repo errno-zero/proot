@@ -369,8 +369,9 @@ void translate_syscall_exit(Tracee *tracee)
 		Reg new_reg;
 		char *tmp;
 
-		/* Error reported by the kernel.  */
-		if ((int) syscall_result < 0)
+		/* Error reported by the kernel, or a file link2symlink has
+		 * renamed itself: this isn't about a directory then.  */
+		if ((int) syscall_result < 0 || is_voided_syscall(tracee, MODIFIED))
 			goto end;
 
 		if (syscall_number == PR_rename) {
