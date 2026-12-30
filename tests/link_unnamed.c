@@ -12,11 +12,13 @@
  * without a name, extend it to SIZE bytes, set its mode to the octal
  * number MODE, then give it the name NAME.  Exit with the errno
  * linkat(2) failed with, or 0, or 125 if there is no such file to give a
- * name to.  */
+ * name to, or 126 if the file doesn't have the mode MODE anymore.  */
 int main(int argc, char **argv)
 {
+	struct stat stats;
 	char path[64];
 	size_t size;
+	int status;
 	int fd;
 
 	if (argc < 3)
@@ -37,5 +39,10 @@ int main(int argc, char **argv)
 		return 125;
 
 	snprintf(path, sizeof(path), "/proc/self/fd/%d", fd);
-	return linkat(AT_FDCWD, path, AT_FDCWD, argv[1], AT_SYMLINK_FOLLOW) == 0 ? EXIT_SUCCESS : errno;
+	status = linkat(AT_FDCWD, path, AT_FDCWD, argv[1], AT_SYMLINK_FOLLOW) == 0 ? EXIT_SUCCESS : errno;
+
+	if (argc > 4 && (fstat(fd, &stats) < 0 || (stats.st_mode & 07777) != (mode_t) strtol(argv[4], NULL, 8)))
+		return 126;
+
+	return status;
 }

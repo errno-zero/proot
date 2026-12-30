@@ -657,17 +657,14 @@ static mode_t get_needed_permissions(const Tracee *tracee, bool is_final, bool i
 	/* The directories a file is removed from or added to have to be
 	 * writable, not the file itself.  That's not true for a renamed
 	 * directory: its ".." entry changes.  */
+	case PR_link:
+	case PR_linkat:
 	case PR_rename:
 	case PR_renameat:
 	case PR_renameat2:
 	case PR_unlink:
 	case PR_unlinkat:
 		return (is_directory ? all : 0);
-
-	/* PRoot may have to read the file to emulate the hard link.  */
-	case PR_link:
-	case PR_linkat:
-		return (is_directory ? all : S_IRUSR);
 
 	default:
 		return all;

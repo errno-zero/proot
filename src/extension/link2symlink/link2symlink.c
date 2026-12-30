@@ -2858,14 +2858,20 @@ static int handle_linkat_from_proc_fd(Tracee *tracee) {
 		return 0;
 	}
 
-	/* Open source file for reading  */
+	/* Open source file for reading.  linkat(2) doesn't need the
+	 * permission to read it, so allow this for a moment if necessary  */
 	int source_fd = open(proc_path, O_RDONLY);
-	if (source_fd < 0) {
-		return 0;
+	if (source_fd < 0 && errno == EACCES
+	    && chmod(proc_path, (stats.st_mode & 07777) | S_IRUSR) == 0) {
+		source_fd = open(proc_path, O_RDONLY);
+		(void) chmod(proc_path, stats.st_mode & 07777);
 	}
 
-	/* Point of no return, below we no longer are allowed to "return 0",
-	 * any errors will be propagated to caller  */
+	/* Point of no return, from here on any errors are propagated to
+	 * caller: with "return 0" the usual link2symlink would make a
+	 * symbolic link to a path that doesn't exist, and report a success  */
+	if (source_fd < 0)
+		return -errno;
 
 	status = copy_to_new_name(source_fd, &stats, target_path);
 	close(source_fd);
