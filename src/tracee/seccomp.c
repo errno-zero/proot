@@ -183,6 +183,10 @@ static int handle_seccomp_event_common(Tracee *tracee)
 
 	sysnum = get_sysnum(tracee, CURRENT);
 
+	/* With -0, fake_id0 handles this one, and translates its path.  */
+	if (sysnum == PR_chroot)
+		set_original_regs_after_seccomp(tracee);
+
 	status = notify_extensions(tracee, SIGSYS_OCC, 0, 0);
 	if (status < 0) {
 		VERBOSE(tracee, 4, "SIGSYS errored out when being handled by an extension");

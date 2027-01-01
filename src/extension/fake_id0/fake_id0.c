@@ -597,9 +597,11 @@ static mode_t get_needed_permissions(const Tracee *tracee, bool is_final, bool i
 		return ((flags & O_ACCMODE) == O_RDONLY && (flags & O_TRUNC) == 0 ? read : all);
 
 	case PR_chdir:
+	case PR_chroot:
 	case PR_execve:
 	case PR_execveat:
 	case PR_fchdir:
+	case PR_getcwd:
 	case PR_getxattr:
 	case PR_inotify_add_watch:
 	case PR_lgetxattr:

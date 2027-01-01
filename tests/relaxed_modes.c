@@ -4,6 +4,8 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
+#include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -186,17 +188,58 @@ static void test_parallel(void)
 	check_mode("parallel", "parallel", 0555);
 }
 
-/* A file that is only read isn't modified in any way.  */
+static void check_unchanged(const char *path, const struct stat *before)
+{
+	struct stat after;
+
+	if (stat(path, &after) < 0)
+		fail(path);
+	if (   before->st_ctim.tv_sec != after.st_ctim.tv_sec
+	    || before->st_ctim.tv_nsec != after.st_ctim.tv_nsec) {
+		printf("the inode of %s was modified while it was only read\n", path);
+		exit(1);
+	}
+}
+
+/* Do this in a child: it changes its root and its working directory.  */
+static void look_at_directory(const char *path, bool change_root)
+{
+	char cwd[PATH_MAX];
+	int status;
+	pid_t pid;
+
+	pid = fork();
+	if (pid < 0)
+		fail("fork");
+	if (pid == 0) {
+		if (chdir(path) < 0)
+			fail("chdir");
+		if (!change_root && getcwd(cwd, sizeof(cwd)) == NULL)
+			fail("getcwd");
+		/* It matters which syscall comes before chroot(2) if the
+		 * latter is refused, as the policy of Android does.  */
+		if (change_root && (unlink("/missing") == 0 || chroot(".") < 0))
+			fail("chroot");
+		exit(0);
+	}
+
+	if (waitpid(pid, &status, 0) < 0 || status != 0)
+		exit(1);
+}
+
+/* What is only read isn't modified in any way.  */
 static void test_read(void)
 {
 	const struct timespec delay = { .tv_nsec = 20 * 1000 * 1000 };
-	struct stat before, after;
+	struct stat directory, file;
 	int fd;
 
 	if (mkdir("read", 0700) < 0)
 		fail("read");
 	make_file("read/file", 0444);
-	if (chmod("read", 0555) < 0 || stat("read/file", &before) < 0)
+	if (   chmod("read", 0555) < 0
+	    || stat("read", &directory) < 0
+	    || stat("read/file", &file) < 0)
 		fail("read");
 
 	/* The kernel's timestamps aren't precise.  */
@@ -206,14 +249,12 @@ static void test_read(void)
 	if (fd < 0 || access("read/file", R_OK) < 0)
 		fail("read/file");
 	close(fd);
+	check_unchanged("read/file", &file);
 
-	if (stat("read/file", &after) < 0)
-		fail("read/file");
-	if (   before.st_ctim.tv_sec != after.st_ctim.tv_sec
-	    || before.st_ctim.tv_nsec != after.st_ctim.tv_nsec) {
-		puts("the inode of a file was modified while it was only read");
-		exit(1);
-	}
+	look_at_directory("read", false);
+	check_unchanged("read", &directory);
+	look_at_directory("read", true);
+	check_unchanged("read", &directory);
 }
 
 int main(void)

@@ -17,17 +17,26 @@ DIR=${TMPDIR:?}/$(mcookie)
 SCRIPT_DIR=$(dirname "$0")
 mkdir "${DIR}"
 
-if ! gcc "${SCRIPT_DIR}/relaxed_modes.c" -o "${DIR}/relaxed_modes" >/dev/null 2>&1; then
+if ! gcc "${SCRIPT_DIR}/relaxed_modes.c" -o "${DIR}/relaxed_modes" >/dev/null 2>&1 \
+|| ! gcc "${SCRIPT_DIR}/refuse.c" -o "${DIR}/refuse" >/dev/null 2>&1; then
     rm -rf "${DIR}"
     exit 125
 fi
 
 STATUS=0
-for NO_SECCOMP in "" PROOT_NO_SECCOMP=1; do
-    WORK=${DIR}/work${NO_SECCOMP}
+COUNT=0
+# The policy of Android refuses chroot(2), PRoot emulates it elsewhere then.
+REFUSE="../refuse chroot 0"
+if ! (cd "${DIR}" && mkdir work && cd work && ${REFUSE} true); then
+    REFUSE=
+fi
+for OPTIONS in "" PROOT_NO_SECCOMP=1 "${REFUSE}" "PROOT_NO_SECCOMP=1 ${REFUSE}"; do
+    COUNT=$((COUNT + 1))
+    WORK=${DIR}/work${COUNT}
     mkdir "${WORK}"
-    if ! (cd "${WORK}" && env ${NO_SECCOMP} ${PROOT} -0 ../relaxed_modes > ../output 2>&1) \
+    if ! (cd "${WORK}" && env ${OPTIONS} ${PROOT} -0 ../relaxed_modes > ../output 2>&1) \
     || ! grep -q '^ok$' "${DIR}/output"; then
+        echo "with \"${OPTIONS}\":"
         cat "${DIR}/output"
         STATUS=1
     fi
