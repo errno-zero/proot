@@ -920,6 +920,25 @@ static int handle_getresgid_exit_end(Tracee *tracee, Config *config, Sysnum sysn
 	return 0;
 }
 
+#ifndef USERLAND
+/**
+ * Tell whether the kernel lets PRoot, and so its tracees, open the regular
+ * file or directory @path with these @flags.  access(2) isn't enough: the
+ * SELinux rules of Android allow apps to read and write a memfd, or a file
+ * they got from another app, but not to open it.
+ */
+static bool can_open(const char *path, int flags)
+{
+	const int fd = open(path, flags | O_CLOEXEC | O_NOCTTY | O_NONBLOCK);
+
+	if (fd < 0)
+		return false;
+
+	(void) close(fd);
+	return true;
+}
+#endif
+
 /**
  * Adjust current @tracee's syscall parameters according to @config.
  * This function always returns 0.
@@ -1173,7 +1192,8 @@ static int handle_sysenter_end(Tracee *tracee, Config *config)
 			char line[64];
 			unsigned int existing_flags = 0;
 			int have_flags = 0;
-			int requested_flags = (int) peek_reg(tracee, CURRENT, SYSARG_3);
+			const int requested_flags = (int) peek_reg(tracee, CURRENT, SYSARG_3);
+			const int requested_mode = requested_flags & O_ACCMODE;
 			struct stat target;
 			FILE *fdinfo;
 
@@ -1192,18 +1212,25 @@ static int handle_sysenter_end(Tracee *tracee, Config *config)
 			if (existing_flags & O_PATH)
 				return 0;
 
-			/* dup() shares the open file description, so it keeps the
-			 * existing access mode instead of the requested one.
-			 * Reopening a regular file or memfd with a different mode
-			 * is how programs derive a reduced-access handle (e.g. a
-			 * read-only memfd to hand to another process); a writable
-			 * dup there silently breaks that guarantee.  Let the
-			 * kernel do the real reopen for those; keep the dup for
-			 * ttys/pipes/sockets, which is what this was added for. */
-			if (have_flags
-			    && (existing_flags & O_ACCMODE) != (unsigned int) (requested_flags & O_ACCMODE)
-			    && stat(path, &target) == 0
-			    && S_ISREG(target.st_mode))
+			/* dup() shares the open file description: its position,
+			 * and its access mode instead of the requested one.
+			 * Programs reopen a regular file, a memfd or a directory
+			 * to read it from the start, or to hand a read-only memfd
+			 * to another process; a writable dup there silently
+			 * breaks that guarantee.  Let the kernel do the real
+			 * reopen for those; keep the dup for ttys/pipes/sockets,
+			 * which is what this was added for, and for a file PRoot
+			 * may not open, if it has the right mode.
+			 *
+			 * Keep it for what is only written too, unlike Linux: if
+			 * the output of PRoot is redirected to a file, programs
+			 * that log to /dev/stderr would truncate this file, or
+			 * overwrite what others have written.  */
+			if (stat(path, &target) == 0
+			    && (S_ISREG(target.st_mode) || S_ISDIR(target.st_mode))
+			    && (   (have_flags && (int) (existing_flags & O_ACCMODE) != requested_mode)
+				|| (requested_mode != O_WRONLY
+				    && can_open(path, requested_mode | (requested_flags & O_NOATIME)))))
 				return 0;
 		}
 
