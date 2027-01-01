@@ -18,5 +18,9 @@ struct compat_statfs {
 
 void restart_syscall_after_seccomp(Tracee* tracee);
 void set_result_after_seccomp(Tracee *tracee, word_t result);
+void restore_result_register_for_handler(Tracee *tracee);
+bool has_all_signals(uint64_t mask);
+bool may_unblock_sigsys(Tracee *tracee);
+void keep_sigsys_unblocked(Tracee *tracee);
 int handle_seccomp_event(Tracee* tracee);
 void fix_and_restart_enosys_syscall(Tracee* tracee);

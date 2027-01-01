@@ -1,5 +1,7 @@
 #include <errno.h>     /* E*, */
-#include <signal.h>    /* SIGSYS, */
+#include <signal.h>    /* SIG*, */
+#include <stdint.h>    /* uint64_t, UINT64_C, */
+#include <sys/ptrace.h> /* ptrace(2), PTRACE_*, */
 #include <unistd.h>    /* getpgid, */
 #include <utime.h>     /* utimbuf, */
 #include <sys/vfs.h>   /* statfs64 */
@@ -12,10 +14,12 @@
 #include "cli/note.h"
 #include "syscall/chain.h"
 #include "syscall/syscall.h"
+#include "ptrace/wait.h"
 #include "tracee/seccomp.h"
 #include "tracee/mem.h"
 #include "tracee/statx.h"
 #include "path/path.h"
+#include "compat.h"
 
 static int handle_seccomp_event_common(Tracee *tracee);
 
@@ -87,6 +91,109 @@ static void set_original_regs_after_seccomp(Tracee *tracee)
 static void make_chained_syscalls_after_seccomp(Tracee *tracee)
 {
 	chain_next_syscall(tracee);
+	push_specific_regs(tracee, false);
+}
+
+#define SIGNAL_BIT(signal) (UINT64_C(1) << ((signal) - 1))
+
+/**
+ * Tell whether @mask, as the kernel has it, stands for all signals, as far
+ * as SIGSYS matters: with or without those that can't be blocked, and those
+ * a fault raises, which programs that report crashes leave out.
+ */
+bool has_all_signals(uint64_t mask)
+{
+	const uint64_t up_to_sigsys = SIGNAL_BIT(SIGSYS) | (SIGNAL_BIT(SIGSYS) - 1);
+
+	mask |= SIGNAL_BIT(SIGKILL) | SIGNAL_BIT(SIGSTOP)
+		| SIGNAL_BIT(SIGILL) | SIGNAL_BIT(SIGTRAP) | SIGNAL_BIT(SIGABRT)
+		| SIGNAL_BIT(SIGBUS) | SIGNAL_BIT(SIGFPE) | SIGNAL_BIT(SIGSEGV);
+
+	return (mask & up_to_sigsys) == up_to_sigsys;
+}
+
+/**
+ * Tell whether SIGSYS may be unblocked once @tracee has blocked all signals,
+ * which it is about to do.  Not if it has blocked this one on purpose, that is,
+ * but not all the others: musl blocks all signals in raise(3), and SIGSYS must
+ * not arrive then.  If all of them are blocked already, this tells nothing
+ * about SIGSYS: a program may start a thread in this state, and musl blocks
+ * them twice in fork(2).  What was found the last time counts then.  This may
+ * be out of date, since PRoot doesn't follow each change of the mask, until all
+ * signals are blocked when they weren't already.
+ */
+bool may_unblock_sigsys(Tracee *tracee)
+{
+	uint64_t blocked;
+
+	if (!get_blocked_signals(tracee, &blocked))
+		return false;
+
+	if (!has_all_signals(blocked))
+		tracee->blocks_sigsys_on_purpose = (blocked & SIGNAL_BIT(SIGSYS)) != 0;
+
+	return !tracee->blocks_sigsys_on_purpose;
+}
+
+/**
+ * Unblock SIGSYS after @tracee has blocked all signals, as the C libraries
+ * do while they start a thread.  If the policy of Android refuses a syscall
+ * while this signal is blocked, the kernel removes its handler for all the
+ * threads, before PRoot can swallow the signal.  Any thread can install this
+ * handler before the signals are unblocked, so it doesn't matter whether
+ * there's one yet.
+ *
+ * The enter stage decides whether to do this, see may_unblock_sigsys().  A
+ * program that blocks only some signals gets what it asked for.  Linux 3.11
+ * or later is needed.  If PRoot runs inside another one, only the outer one
+ * does this.
+ */
+void keep_sigsys_unblocked(Tracee *tracee)
+{
+	uint64_t mask;
+
+	if (!get_blocked_signals(tracee, &mask))
+		return;
+
+	mask &= ~SIGNAL_BIT(SIGSYS);
+	(void) ptrace(PTRACE_SETSIGMASK, tracee->pid, sizeof(mask), &mask);
+}
+
+/**
+ * Undo what the exit stage did to the result register of @tracee, if it was
+ * run for the syscall that a filter of this program has just refused.  The
+ * kernel leaves the first argument there on ARM and the number elsewhere,
+ * and the handler of SIGSYS reads them.
+ */
+void restore_result_register_for_handler(Tracee *tracee)
+{
+	const bool was_sysexit = tracee->are_regs_from_sysexit;
+	word_t last[INSTR_POINTER + 1];
+	Reg reg;
+
+	tracee->restore_sysarg1_after_sigsys = false;
+	tracee->are_regs_from_sysexit = false;
+
+	for (reg = SYSARG_NUM; reg <= INSTR_POINTER; reg++)
+		last[reg] = peek_reg(tracee, CURRENT, reg);
+
+	if (fetch_regs(tracee) < 0 || !was_sysexit)
+		return;
+
+	/* If it has run since this exit stage, there was no stage for this
+	 * syscall, and the ORIGINAL registers are older.  The other registers
+	 * don't count: ARM kernels use one of them to tell the stages
+	 * apart.  */
+	for (reg = SYSARG_NUM; reg <= INSTR_POINTER; reg++) {
+		if (last[reg] != peek_reg(tracee, CURRENT, reg))
+			return;
+	}
+
+#if defined(ARCH_ARM_EABI) || defined(ARCH_ARM64)
+	poke_reg(tracee, SYSARG_RESULT, peek_reg(tracee, ORIGINAL, SYSARG_1));
+#else
+	poke_reg(tracee, SYSARG_RESULT, peek_reg(tracee, ORIGINAL, SYSARG_NUM));
+#endif
 	push_specific_regs(tracee, false);
 }
 

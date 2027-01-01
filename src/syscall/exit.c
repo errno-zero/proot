@@ -99,6 +99,11 @@ void translate_syscall_exit(Tracee *tracee)
 		translate_brk_exit(tracee);
 		goto end;
 
+	case PR_rt_sigprocmask:
+		if ((int) syscall_result == 0 && tracee->keeps_sigsys_unblocked)
+			keep_sigsys_unblocked(tracee);
+		goto end;
+
 	case PR_getcwd: {
 		char path[PATH_MAX];
 		size_t new_size;

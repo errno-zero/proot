@@ -174,14 +174,14 @@ static bool is_emulated_ptracee(const Tracee *ptracer, pid_t pid, word_t wait_op
 }
 
 /**
- * Tell whether SIGCHLD interrupts the syscall @tracee is entering, ie.
- * whether it doesn't block this signal.
+ * Store in @blocked the signals @tracee blocks, as the kernel has them: bit 0
+ * is signal 1.  This function returns false if PRoot can't find out, for
+ * instance because it is traced itself, by another PRoot or a debugger.
  */
-static bool is_interrupted_by_sigchld(const Tracee *tracee)
+bool get_blocked_signals(const Tracee *tracee, uint64_t *blocked)
 {
 	static bool is_supported = true;
 	static bool is_checked = false;
-	uint64_t blocked;
 	pid_t tracer;
 
 	/* PRoot doesn't emulate the request below, and warns about it: a
@@ -196,12 +196,24 @@ static bool is_interrupted_by_sigchld(const Tracee *tracee)
 		return false;
 
 	/* It requires Linux >= 3.11.  */
-	if (ptrace(PTRACE_GETSIGMASK, tracee->pid, sizeof(blocked), &blocked) < 0) {
+	if (ptrace(PTRACE_GETSIGMASK, tracee->pid, sizeof(*blocked), blocked) < 0) {
 		is_supported = (errno == ESRCH);
 		return false;
 	}
 
-	return ((blocked >> (SIGCHLD - 1)) & 1) == 0;
+	return true;
+}
+
+/**
+ * Tell whether SIGCHLD interrupts the syscall @tracee is entering, ie.
+ * whether it doesn't block this signal.
+ */
+static bool is_interrupted_by_sigchld(const Tracee *tracee)
+{
+	uint64_t blocked;
+
+	return get_blocked_signals(tracee, &blocked)
+	    && ((blocked >> (SIGCHLD - 1)) & 1) == 0;
 }
 
 /**

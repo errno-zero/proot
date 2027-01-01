@@ -335,6 +335,18 @@ typedef struct tracee {
 	 * right after.  */
 	bool sysexit_from_sigsys;
 
+	/* True if the CURRENT registers are those of the last exit stage,
+	 * see restore_result_register_for_handler().  */
+	bool are_regs_from_sysexit;
+
+	/* True if the current rt_sigprocmask(2) blocks all signals, and SIGSYS
+	 * may be unblocked after it, see keep_sigsys_unblocked().  */
+	bool keeps_sigsys_unblocked;
+
+	/* True if SIGSYS was blocked the last time may_unblock_sigsys() found
+	 * that not all signals were.  */
+	bool blocks_sigsys_on_purpose;
+
 	/* Context used to collect all the temporary dynamic memory
 	 * allocations.  */
 	TALLOC_CTX *ctx;

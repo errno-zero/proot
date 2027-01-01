@@ -21,6 +21,7 @@
  */
 
 #include <errno.h>       /* errno(3), E* */
+#include <signal.h>      /* SIG_BLOCK, */
 #include <talloc.h>      /* talloc_*, */
 #include <sys/un.h>      /* struct sockaddr_un, */
 #include <linux/net.h>   /* SYS_*, */
@@ -79,6 +80,7 @@
 #include "tracee/tracee.h"
 #include "tracee/reg.h"
 #include "tracee/mem.h"
+#include "tracee/seccomp.h"
 #include "tracee/abi.h"
 #include "tracee/event.h"
 #include "path/path.h"
@@ -2752,6 +2754,22 @@ static void maybe_replace_auxv(Tracee *tracee, const char *path, Reg reg, word_t
 }
 
 /**
+ * Tell whether @tracee is about to block all signals, see
+ * keep_sigsys_unblocked().
+ */
+static bool is_blocking_all_signals(const Tracee *tracee)
+{
+	const word_t set = peek_reg(tracee, CURRENT, SYSARG_2);
+	uint64_t mask; /* The kernel's: the C library may have a larger sigset_t.  */
+
+	return (int) peek_reg(tracee, CURRENT, SYSARG_1) == SIG_BLOCK
+	    && set != 0
+	    && peek_reg(tracee, CURRENT, SYSARG_4) == sizeof(mask)
+	    && read_data(tracee, &mask, set, sizeof(mask)) >= 0
+	    && has_all_signals(mask);
+}
+
+/**
  * Translate the input arguments of the current @tracee's syscall in the
  * @tracee->pid process area. This function sets @tracee->status to
  * -errno if an error occured from the tracee's point-of-view (EFAULT
@@ -3959,6 +3977,13 @@ int translate_syscall_enter(Tracee *tracee)
 			SYSARG_2,
 			(peek_reg(tracee, CURRENT, SYSARG_3) & AT_SYMLINK_NOFOLLOW) ? SYMLINK : REGULAR
 		);
+		break;
+
+	case PR_rt_sigprocmask:
+		tracee->keeps_sigsys_unblocked = is_blocking_all_signals(tracee)
+			&& may_unblock_sigsys(tracee);
+		if (tracee->keeps_sigsys_unblocked)
+			request_sysexit(tracee);
 		break;
 
 	case PR_prctl:

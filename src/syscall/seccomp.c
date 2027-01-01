@@ -34,6 +34,7 @@
 #include <sys/types.h>     /* size_t, */
 #include <talloc.h>        /* talloc_*, */
 #include <errno.h>         /* E*, */
+#include <signal.h>        /* SIG_BLOCK, */
 #include <string.h>        /* memcpy(3), */
 #include <stddef.h>        /* offsetof(3), */
 #include <stdint.h>        /* uint*_t, UINT*_MAX, */
@@ -171,6 +172,17 @@ static const ArgsFilter args_filters[] = {
 		.value_arg = 0,
 		.nb_values = 1,
 		.values = { RLIMIT_STACK },
+		.pointer_arg = 1,
+	},
+	{
+		/* Only to block further signals, as glibc and musl do to
+		 * block all of them while they start a thread.  They restore
+		 * the former ones with SIG_SETMASK then, as siglongjmp(3) and
+		 * swapcontext(3) do.  */
+		.sysnum = PR_rt_sigprocmask,
+		.value_arg = 0,
+		.nb_values = 1,
+		.values = { SIG_BLOCK },
 		.pointer_arg = 1,
 	},
 	/* Only without an offset for the input: the kernel accepts one
@@ -655,6 +667,7 @@ static FilteredSysnum proot_sysnums[] = {
 	{ PR_renameat,		FILTER_SYSEXIT },
 	{ PR_renameat2,		FILTER_SYSEXIT },
 	{ PR_rmdir,		0 },
+	{ PR_rt_sigprocmask,	FILTER_BY_ARGS },
 	{ PR_sendfile,		FILTER_BY_ARGS },
 	{ PR_sendfile64,	FILTER_BY_ARGS },
 	{ PR_setrlimit,		FILTER_BY_ARGS },

@@ -383,16 +383,16 @@ static void note_sigterm(const Tracee *tracee)
 }
 
 /**
- * Tell whether SIGTERM is in a set of signals of @tracee, according to the
+ * Tell whether @signal is in a set of signals of @tracee, according to the
  * given @format, see read_proc_status_field().  @tracee may be NULL.
  */
-static bool has_sigterm(const Tracee *tracee, const char *format)
+static bool has_signal(const Tracee *tracee, const char *format, int signal)
 {
 	unsigned long long signals;
 
 	return tracee != NULL
 	    && read_proc_status_field(tracee->pid, format, &signals)
-	    && (signals & (1ULL << (SIGTERM - 1))) != 0;
+	    && (signals & (1ULL << (signal - 1))) != 0;
 }
 
 /**
@@ -413,7 +413,7 @@ static bool pass_sigterm_on(void)
 		bool is_blocked;
 
 		tracee = get_program();
-		is_blocked = has_sigterm(tracee, "SigBlk: %llx");
+		is_blocked = has_signal(tracee, "SigBlk: %llx", SIGTERM);
 
 		if (start_ms == 0)
 			start_ms = now;
@@ -429,8 +429,8 @@ static bool pass_sigterm_on(void)
 		 * instance, so it is left alone then.  */
 		if (   !is_blocked
 		    && program_sigterm_ms < start_ms - SIGTERM_DELAY_MS
-		    && !has_sigterm(tracee, "ShdPnd: %llx")
-		    && !has_sigterm(tracee, "SigIgn: %llx")) {
+		    && !has_signal(tracee, "ShdPnd: %llx", SIGTERM)
+		    && !has_signal(tracee, "SigIgn: %llx", SIGTERM)) {
 			is_ending = true;
 			if (tracee != NULL)
 				(void) kill(tracee->pid, SIGTERM);
@@ -1373,6 +1373,15 @@ int handle_tracee_event(Tracee *tracee, int tracee_status)
 					tracee->skip_next_seccomp_signal = false;
 					tracee->restore_sysarg1_after_sigsys = false;
 					signal = 0;
+				} else if (siginfo.si_errno != 0 && has_signal(tracee, "SigCgt: %llx", SIGSYS)) {
+					/* The policy of Android doesn't set this value,
+					 * but the sandboxes of Firefox and Chromium
+					 * tell their handler with it what to do.
+					 * Without a handler, this is maybe a filter that
+					 * PRoot runs under, and the signal would kill the
+					 * program.  */
+					VERBOSE(tracee, 4, "SIGSYS for the handler of the program");
+					restore_result_register_for_handler(tracee);
 				} else {
 					signal = handle_seccomp_event(tracee);
 				}

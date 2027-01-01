@@ -158,6 +158,7 @@ static bool translate_syscall_stage(Tracee *tracee, bool may_finish_at_enter)
 			return false;
 	}
 	tracee->regs_fetched_at_stop = false;
+	tracee->are_regs_from_sysexit = !is_enter_stage;
 
 	int suppressed_syscall_status = 0;
 
